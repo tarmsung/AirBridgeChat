@@ -21,8 +21,7 @@ const REQUIRED_ENV = [
   // OPS_WHATSAPP_NUMBER is still needed so alerts know who to message
   'OPS_WHATSAPP_NUMBER',
   'ECOCASH_BASE_URL',
-  'ECOCASH_CLIENT_ID',
-  'ECOCASH_CLIENT_SECRET',
+  'ECOCASH_API_KEY',
   'ECOCASH_MERCHANT_CODE',
   'ECOCASH_MERCHANT_PIN',
   'ECOCASH_MERCHANT_NUMBER',
@@ -63,11 +62,9 @@ app.use(express.urlencoded({ extended: true }));
 // WebSocket connection, not incoming HTTP webhooks.
 const webhookRoutes  = require('./routes/webhook');
 const adminRoutes    = require('./routes/admin');
-const mockRoutes     = require('./routes/mock');
 
 app.use('/webhook/ecocash',  webhookRoutes);
 app.use('/admin',            adminRoutes);
-app.use('/mock',             mockRoutes);
 
 // Health-check endpoint — used by load balancers and uptime monitors
 app.get('/health', (_req, res) => {

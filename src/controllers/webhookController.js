@@ -60,10 +60,12 @@ async function handleEcocashCallback(req, res) {
     }
 
     const payload     = req.body;
-    const merchantRef = payload.merchantRef || payload.merchant_ref;
-    const status      = (payload.status || '').toUpperCase();
-    const ecocashRef  = payload.ecocashRef || payload.transaction_ref || null;
-    const paidAmount  = parseFloat(payload.amount || 0);
+    // EcoCash callback fields: transactionOperationStatus, clientReference, ecocashReference
+    const merchantRef = payload.clientReference  || payload.merchantRef  || payload.merchant_ref;
+    const status      = (payload.transactionOperationStatus || payload.status || '').toUpperCase();
+    const ecocashRef  = payload.ecocashReference || payload.ecocashRef   || payload.transaction_ref || null;
+    // amount may be nested { amount, currency } (lookup API) or a flat number (callback)
+    const paidAmount  = parseFloat(payload.amount?.amount ?? payload.amount ?? 0);
 
     console.info(`[EcoCash CB] merchantRef=${merchantRef} status=${status} amount=${paidAmount}`);
 
@@ -158,20 +160,20 @@ async function handleEcocashCallback(req, res) {
 async function startPollFallback(merchantRef, customerPhone) {
   try {
     console.info(`[Poll] Starting fallback poll for ${merchantRef}`);
-    const data = await pollTransactionStatus(merchantRef);
+    const data = await pollTransactionStatus(merchantRef, customerPhone);
 
-    // Synthesise a callback-like event to reuse the callback handler logic
+    // Synthesise a callback-like event using real EcoCash field names
+    const syntheticBody = {
+      clientReference:             merchantRef,
+      transactionOperationStatus:  data.status,
+      amount:                      data.amount,
+      ecocashReference:            data.ecocashReference || data.ecocashRef,
+    };
     const syntheticReq = {
-      body: {
-        merchantRef,
-        status:       data.status,
-        amount:       data.amount,
-        ecocashRef:   data.ecocashRef || data.transactionRef,
-      },
-      rawBody: JSON.stringify({ merchantRef, status: data.status }),
+      body:    syntheticBody,
+      rawBody: JSON.stringify(syntheticBody),
       headers: {
-        // Skip signature check for internally-generated synthetic callbacks
-        'x-ecocash-signature': generateInternalSignature(JSON.stringify({ merchantRef, status: data.status })),
+        'x-ecocash-signature': generateInternalSignature(JSON.stringify(syntheticBody)),
       },
     };
 

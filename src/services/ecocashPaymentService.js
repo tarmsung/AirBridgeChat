@@ -1,6 +1,7 @@
 // src/services/ecocashPaymentService.js
 // EcoCash Direct Merchant API — payment initiation and status polling.
 //
+// Auth: X-API-KEY header (static key, no OAuth2).
 // Design decisions:
 //  - Payment initiation is fire-and-forget toward EcoCash; the result
 //    arrives via the signed callback.  We store merchantRef in the session
@@ -8,16 +9,14 @@
 //  - Poll fallback (pollTransactionStatus) is called every 15s for up to
 //    3 minutes in case the callback never fires (network issues, EcoCash
 //    outage).  This is triggered from the webhook controller post-payment.
-//  - On 401 responses we invalidate the cached token and retry once.
 
 const axios = require('axios');
-const { getAccessToken, invalidateToken } = require('./ecocashTokenManager');
 
-const { ECOCASH_BASE_URL, ECOCASH_MERCHANT_CODE, ECOCASH_MERCHANT_PIN,
-        ECOCASH_MERCHANT_NUMBER, ECOCASH_CALLBACK_URL } = process.env;
+const { ECOCASH_BASE_URL, ECOCASH_API_KEY, ECOCASH_MERCHANT_CODE,
+        ECOCASH_MERCHANT_PIN, ECOCASH_MERCHANT_NUMBER, ECOCASH_CALLBACK_URL } = process.env;
 
 /**
- * Make an authenticated request to EcoCash, handling 401 token refresh.
+ * Make an authenticated request to EcoCash using X-API-KEY header.
  *
  * @param {string} method
  * @param {string} path
@@ -26,34 +25,18 @@ const { ECOCASH_BASE_URL, ECOCASH_MERCHANT_CODE, ECOCASH_MERCHANT_PIN,
  * @returns {Promise<Object>} response.data
  */
 async function ecocashRequest(method, path, data, params) {
-  let token = await getAccessToken();
-
-  const makeRequest = async (bearerToken) =>
-    axios({
-      method,
-      url: `${ECOCASH_BASE_URL}${path}`,
-      headers: {
-        Authorization: `Bearer ${bearerToken}`,
-        'Content-Type': 'application/json',
-      },
-      data,
-      params,
-      timeout: 15_000,
-    });
-
-  try {
-    const response = await makeRequest(token);
-    return response.data;
-  } catch (err) {
-    if (err.response?.status === 401) {
-      // Cached token was rejected — invalidate and retry once
-      await invalidateToken();
-      token = await getAccessToken();
-      const response = await makeRequest(token);
-      return response.data;
-    }
-    throw err;
-  }
+  const response = await axios({
+    method,
+    url: `${ECOCASH_BASE_URL}${path}`,
+    headers: {
+      'X-API-KEY':    ECOCASH_API_KEY,
+      'Content-Type': 'application/json',
+    },
+    data,
+    params,
+    timeout: 15_000,
+  });
+  return response.data;
 }
 
 /**
@@ -86,14 +69,23 @@ async function initiatePayment({ merchantRef, customerPhone, amount, description
 }
 
 /**
- * Poll EcoCash for the current status of a transaction.
+ * Look up the current status of a transaction via EcoCash Transaction Lookup API.
  * Used as a fallback when the callback never arrives.
  *
- * @param {string} merchantRef
- * @returns {Promise<Object>} EcoCash transaction status object
+ * @param {string} merchantRef    - UUID sent as sourceReference to EcoCash
+ * @param {string} customerPhone  - Customer's mobile number (2637XXXXXXXX)
+ * @returns {Promise<Object>}     - EcoCash transaction status object
  */
-async function checkTransactionStatus(merchantRef) {
-  return ecocashRequest('GET', '/transactions/check', null, { merchantRef });
+async function checkTransactionStatus(merchantRef, customerPhone) {
+  const isSandbox = (ECOCASH_BASE_URL || '').includes('developers.ecocash.co.zw');
+  const path = isSandbox
+    ? '/api/v1/transaction/c2b/status/sandbox'
+    : '/api/v1/transaction/c2b/status/live';
+
+  return ecocashRequest('POST', path, {
+    sourceMobileNumber: customerPhone,
+    sourceReference:    merchantRef,
+  });
 }
 
 /**
@@ -104,16 +96,18 @@ async function checkTransactionStatus(merchantRef) {
  * NOTE: This is only a fallback — primary flow is callback-driven.
  *
  * @param {string} merchantRef
+ * @param {string} customerPhone - Required by EcoCash Transaction Lookup API
  * @returns {Promise<Object>}
  */
-async function pollTransactionStatus(merchantRef) {
+async function pollTransactionStatus(merchantRef, customerPhone) {
   const INTERVAL_MS  = 15_000;
   const MAX_ATTEMPTS = 12; // 12 × 15s = 3 minutes
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     await sleep(INTERVAL_MS);
 
-    const data = await checkTransactionStatus(merchantRef);
+    const data = await checkTransactionStatus(merchantRef, customerPhone);
+    // Real API returns { status, amount: { amount, currency }, ecocashReference, ... }
     const status = (data.status || '').toUpperCase();
 
     console.info(`[EcoCash] Poll #${attempt} merchantRef=${merchantRef} status=${status}`);

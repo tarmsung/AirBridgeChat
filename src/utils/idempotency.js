@@ -12,17 +12,14 @@ const { randomUUID } = require('crypto');
 
 /**
  * Generate a unique merchant reference.
- * Format: AB-{timestamp_ms}-{random6hex}
- * Example: AB-1717145423000-a3f9b2
+ * Returns a standard UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
  *
- * Keep it short enough to fit EcoCash's VARCHAR(50) field.
+ * EcoCash requires sourceReference to be a valid UUID format.
  *
  * @returns {string}
  */
 function generateMerchantRef() {
-  const ts = Date.now();
-  const rand = randomUUID().replace(/-/g, '').slice(0, 6);
-  return `AB-${ts}-${rand}`;
+  return randomUUID();
 }
 
 /**
