@@ -12,8 +12,7 @@
 
 const axios = require('axios');
 
-const { ECOCASH_BASE_URL, ECOCASH_API_KEY, ECOCASH_MERCHANT_CODE,
-        ECOCASH_MERCHANT_PIN, ECOCASH_MERCHANT_NUMBER, ECOCASH_CALLBACK_URL } = process.env;
+const { ECOCASH_BASE_URL, ECOCASH_API_KEY } = process.env;
 
 /**
  * Make an authenticated request to EcoCash using X-API-KEY header.
@@ -25,18 +24,28 @@ const { ECOCASH_BASE_URL, ECOCASH_API_KEY, ECOCASH_MERCHANT_CODE,
  * @returns {Promise<Object>} response.data
  */
 async function ecocashRequest(method, path, data, params) {
-  const response = await axios({
-    method,
-    url: `${ECOCASH_BASE_URL}${path}`,
-    headers: {
-      'X-API-KEY':    ECOCASH_API_KEY,
-      'Content-Type': 'application/json',
-    },
-    data,
-    params,
-    timeout: 15_000,
-  });
-  return response.data;
+  const url = `${ECOCASH_BASE_URL}${path}`;
+  console.info(`[EcoCash] ${method} ${url}`, data ? JSON.stringify(data) : '');
+  try {
+    const response = await axios({
+      method,
+      url,
+      headers: {
+        'X-API-KEY':    ECOCASH_API_KEY,
+        'Content-Type': 'application/json',
+      },
+      data,
+      params,
+      timeout: 15_000,
+    });
+    console.info(`[EcoCash] Response ${response.status}:`, JSON.stringify(response.data));
+    return response.data;
+  } catch (err) {
+    const status = err.response?.status;
+    const body   = JSON.stringify(err.response?.data);
+    console.error(`[EcoCash] Request failed — HTTP ${status}: ${body} | ${err.message}`);
+    throw err;
+  }
 }
 
 /**
@@ -51,21 +60,21 @@ async function ecocashRequest(method, path, data, params) {
  * @returns {Promise<Object>}              - EcoCash API response body
  */
 async function initiatePayment({ merchantRef, customerPhone, amount, description }) {
+  const isSandbox = (ECOCASH_BASE_URL || '').includes('developers.ecocash.co.zw');
+  const path = isSandbox
+    ? '/api/v2/payment/instant/c2b/sandbox'
+    : '/api/v2/payment/instant/c2b/live';
+
   const body = {
-    merchantCode:        ECOCASH_MERCHANT_CODE,
-    merchantPin:         ECOCASH_MERCHANT_PIN,
-    merchantNumber:      ECOCASH_MERCHANT_NUMBER,
-    merchantRef,
-    merchantPhoneNumber: customerPhone,
-    description,
-    // EcoCash requires exactly 2 decimal places as a string
-    amount:              Number(amount).toFixed(2),
-    currency:            'USD',
-    callbackUrl:         ECOCASH_CALLBACK_URL,
+    customerMsisdn:  customerPhone,
+    amount:          Number(amount),
+    reason:          description,
+    currency:        'USD',
+    sourceReference: merchantRef,   // UUID — used for lookup and idempotency
   };
 
-  console.info(`[EcoCash] Initiating payment merchantRef=${merchantRef} amount=${body.amount}`);
-  return ecocashRequest('POST', '/transactions/initiate', body);
+  console.info(`[EcoCash] Initiating payment ref=${merchantRef} amount=${body.amount}`);
+  return ecocashRequest('POST', path, body);
 }
 
 /**
