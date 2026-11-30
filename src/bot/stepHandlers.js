@@ -160,8 +160,8 @@ async function handleConfirmOrder(text, session, customerPhone) {
   await db.query(
     `INSERT INTO transactions
        (customer_id, merchant_ref, recipient_number, destination_network,
-        airtime_amount, platform_fee, total_charge, status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING')`,
+        airtime_amount, platform_fee, total_charge, payer_number, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')`,
     [
       customerId,
       merchantRef,
@@ -170,6 +170,7 @@ async function handleConfirmOrder(text, session, customerPhone) {
       session.airtimeAmount,
       session.platformFee,
       session.totalCharge,
+      session.payerNumber,
     ]
   );
 

@@ -47,7 +47,11 @@ app.use(cors());
 app.use(morgan('combined'));
 
 // Global JSON parser (EcoCash webhook route overrides this with raw parser)
-app.use(express.json());
+// The global parser runs before the webhook router, so keep the exact raw
+// bytes here for HMAC verification of EcoCash callbacks.
+app.use(express.json({
+  verify: (req, _res, buf) => { req.rawBody = buf.toString('utf8'); },
+}));
 app.use(express.urlencoded({ extended: true }));
 
 // ─── Routes ───────────────────────────────────────────────────────────────────

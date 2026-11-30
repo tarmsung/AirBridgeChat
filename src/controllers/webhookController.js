@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const db     = require('../db');
 const { resolvePhoneByRef } = require('../services/sessionManager');
 const { dispatchQueue }     = require('../workers/dispatchWorker');
-const { pollTransactionStatus } = require('../services/ecocashPaymentService');
+const { pollTransactionStatus, checkTransactionStatus } = require('../services/ecocashPaymentService');
 
 /**
  * Verify the HMAC-SHA256 signature on the EcoCash callback.
@@ -50,8 +50,15 @@ async function handleEcocashCallback(req, res) {
   res.sendStatus(200);
 
   try {
-    // Validate HMAC signature if EcoCash sends one.
-    // Sandbox does not send a signature — skip verification in that case.
+    // SECURITY MODEL
+    // The callback body is attacker-controllable: anyone who knows the URL
+    // can POST to it. So we treat a callback only as a hint ("go check this
+    // reference") and never as proof of payment. The status we act on always
+    // comes from our own authenticated call to the EcoCash lookup API.
+    //
+    // A signature that is present but wrong is rejected outright. A missing
+    // signature is tolerated (the sandbox doesn't send one) because the lookup
+    // below is what actually protects us.
     const rawBody   = req.rawBody || JSON.stringify(req.body);
     const signature = req.headers['x-ecocash-signature'] || '';
 
@@ -59,33 +66,28 @@ async function handleEcocashCallback(req, res) {
       console.warn('[EcoCash CB] Invalid HMAC signature — ignoring callback');
       return;
     }
+    if (!signature) {
+      console.warn('[EcoCash CB] Unsigned callback — will verify with EcoCash lookup');
+    }
 
-    const payload     = req.body;
+    const payload     = req.body || {};
     // EcoCash callback fields: transactionOperationStatus, clientReference, ecocashReference
-    const merchantRef = payload.clientReference  || payload.merchantRef  || payload.merchant_ref;
-    const status      = (payload.transactionOperationStatus || payload.status || '').toUpperCase();
-    const ecocashRef  = payload.ecocashReference || payload.ecocashRef   || payload.transaction_ref || null;
-    // amount may be nested { amount, currency } (lookup API) or a flat number (callback)
-    const paidAmount  = parseFloat(payload.amount?.amount ?? payload.amount ?? 0);
+    const merchantRef = payload.clientReference || payload.merchantRef || payload.merchant_ref;
+    const cbStatus    = String(payload.transactionOperationStatus || payload.status || '').toUpperCase();
 
-    console.info(`[EcoCash CB] merchantRef=${merchantRef} status=${status} amount=${paidAmount}`);
+    // Log only the fields we use — never raw headers (may carry secrets)
+    console.info(`[EcoCash CB] merchantRef=${merchantRef} callbackStatus=${cbStatus}`);
 
     if (!merchantRef) {
       console.warn('[EcoCash CB] Missing merchantRef — ignoring');
       return;
     }
 
-    // Only process SUCCESS or PAID status
-    if (status !== 'SUCCESS' && status !== 'PAID') {
-      console.info(`[EcoCash CB] Non-payment status "${status}" — ignoring`);
-      return;
-    }
-
-    // Fetch transaction (idempotency check — Rule 3)
     const { rows } = await db.query(
-      `SELECT id, status, total_charge, recipient_number, destination_network,
-              airtime_amount, customer_id
-       FROM transactions WHERE merchant_ref = $1`,
+      `SELECT t.id, t.status, t.total_charge, t.recipient_number, t.destination_network,
+              t.airtime_amount, t.payer_number, c.whatsapp_number
+       FROM transactions t JOIN customers c ON c.id = t.customer_id
+       WHERE t.merchant_ref = $1`,
       [merchantRef]
     );
     const txn = rows[0];
@@ -95,56 +97,103 @@ async function handleEcocashCallback(req, res) {
       return;
     }
 
-    // Idempotency: skip if already processed (Rule 3)
+    // Cheap early exit; the real guard is the conditional UPDATE below
     if (txn.status !== 'PENDING') {
       console.info(`[EcoCash CB] Already processed (status=${txn.status}) — skipping`);
       return;
     }
 
-    // Amount integrity check (tolerance 0.001 to handle float rounding)
-    const expectedAmount = parseFloat(txn.total_charge);
-    if (Math.abs(paidAmount - expectedAmount) > 0.001) {
-      console.error(
-        `[EcoCash CB] Amount mismatch! Expected $${expectedAmount} got $${paidAmount} ` +
-        `for merchantRef=${merchantRef}`
-      );
-      // Don't process — potential fraud or data corruption
+    // ── Source of truth: ask EcoCash directly ────────────────────────────────
+    let lookup;
+    try {
+      lookup = await checkTransactionStatus(merchantRef, txn.payer_number || txn.whatsapp_number);
+    } catch (err) {
+      // Leave the transaction PENDING; a later callback or poll can retry.
+      console.error(`[EcoCash CB] Status lookup failed for ${merchantRef}: ${err.message}`);
       return;
     }
 
-    // Update transaction status PENDING → PAID
-    await db.query(
+    const status     = String(lookup?.status || '').toUpperCase();
+    const ecocashRef = lookup?.ecocashReference || lookup?.ecocashRef || null;
+    const paidAmount = parseFloat(lookup?.amount?.amount ?? lookup?.amount);
+
+    if (cbStatus && status !== cbStatus) {
+      console.warn(
+        `[EcoCash CB] Callback said ${cbStatus} but EcoCash lookup says ${status} for ${merchantRef}`
+      );
+    }
+
+    // ── FAILED / CANCELLED ───────────────────────────────────────────────────
+    if (status === 'FAILED' || status === 'CANCELLED') {
+      const { rowCount } = await db.query(
+        `UPDATE transactions SET status = 'FAILED', ecocash_ref = $1, failed_at = NOW()
+         WHERE id = $2 AND status = 'PENDING'`,
+        [ecocashRef, txn.id]
+      );
+      if (rowCount === 0) return; // another callback got here first
+
+      await db.query(
+        `INSERT INTO transaction_audit_log
+           (transaction_id, from_status, to_status, triggered_by, metadata)
+         VALUES ($1, 'PENDING', 'FAILED', 'ecocashCallback', $2)`,
+        [txn.id, JSON.stringify({ ecocashRef, status })]
+      );
+
+      console.info(`[EcoCash CB] Payment ${status} for merchantRef=${merchantRef}`);
+      if (txn.whatsapp_number) {
+        const { sendMessage } = require('../bot/whatsappClient');
+        await sendMessage(txn.whatsapp_number,
+          `❌ Payment failed or was cancelled.\n\nReply *hi* to try again.`
+        );
+      }
+      return;
+    }
+
+    if (status !== 'SUCCESS' && status !== 'PAID') {
+      console.info(`[EcoCash CB] EcoCash status "${status}" for ${merchantRef} — not acting yet`);
+      return;
+    }
+
+    // ── SUCCESS: amount must be present and match exactly ────────────────────
+    const expectedAmount = parseFloat(txn.total_charge);
+    if (!Number.isFinite(paidAmount) || Math.abs(paidAmount - expectedAmount) > 0.001) {
+      console.error(
+        `[EcoCash CB] Amount mismatch! Expected $${expectedAmount} got $${paidAmount} for ${merchantRef}`
+      );
+      return;
+    }
+
+    // Atomic PENDING → PAID. If two callbacks race, only one gets rowCount 1,
+    // so airtime can only ever be queued once.
+    const { rowCount } = await db.query(
       `UPDATE transactions
        SET status = 'PAID', ecocash_ref = $1, paid_at = NOW()
-       WHERE id = $2`,
+       WHERE id = $2 AND status = 'PENDING'`,
       [ecocashRef, txn.id]
     );
+    if (rowCount === 0) {
+      console.info(`[EcoCash CB] ${merchantRef} already moved on by another callback — skipping`);
+      return;
+    }
 
-    // Audit log
     await db.query(
       `INSERT INTO transaction_audit_log
          (transaction_id, from_status, to_status, triggered_by, metadata)
        VALUES ($1, 'PENDING', 'PAID', 'ecocashCallback', $2)`,
-      [txn.id, JSON.stringify({ ecocashRef, paidAmount, status })]
+      [txn.id, JSON.stringify({ ecocashRef, paidAmount, status, verifiedBy: 'lookup' })]
     );
 
-    // Look up the customer's WhatsApp number for dispatch confirmation
-    const { rows: custRows } = await db.query(
-      `SELECT whatsapp_number FROM customers WHERE id = $1`,
-      [txn.customer_id]
-    );
-    const customerPhone = custRows[0]?.whatsapp_number;
-
-    // Rule 2: NEVER dispatch inline — always use BullMQ queue
+    // Rule 2: NEVER dispatch inline — always use BullMQ queue.
+    // jobId = merchantRef makes BullMQ drop any duplicate add.
     await dispatchQueue.add('dispatch', {
       merchantRef,
       recipientNumber: txn.recipient_number,
       network:         txn.destination_network,
       airtimeAmount:   parseFloat(txn.airtime_amount),
-      customerPhone,
-    });
+      customerPhone:   txn.whatsapp_number,
+    }, { jobId: merchantRef });
 
-    console.info(`[EcoCash CB] Dispatch job queued for merchantRef=${merchantRef}`);
+    console.info(`[EcoCash CB] Payment verified, dispatch queued for merchantRef=${merchantRef}`);
 
   } catch (err) {
     console.error('[EcoCash CB] Processing error:', err.message);

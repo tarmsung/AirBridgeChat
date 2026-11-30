@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
-    "migrate": "psql $DATABASE_URL -f src/db/migrations/001_initial.sql",
+    "migrate": "psql $DATABASE_URL -f src/db/migrations/001_initial.sql && psql $DATABASE_URL -f src/db/migrations/002_payer_number.sql",
     "worker": "node src/workers/dispatchWorker.js"
   },
   "engines": {
