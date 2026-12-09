@@ -52,7 +52,7 @@ function pick(obj, paths) {
 
 const codeOf    = (body) => { const c = pick(body, ['responseCode', 'code']); return c == null ? null : String(c); };
 const statusOf  = (body) => String(pick(body, ['status', 'transactionStatus']) || '').toUpperCase();
-const messageOf = (body) => pick(body, ['responseDescription', 'message', 'description', 'error']);
+const messageOf = (body) => pick(body, ['responseMessage', 'responseDescription', 'message', 'description', 'error']);
 const livemodeOf = (headers) => {
   const v = headers?.['x-rechargely-livemode'];
   return v === undefined ? null : String(v).toLowerCase() === 'true';
@@ -162,8 +162,8 @@ async function preAuth(req) {
   if (res.status >= 200 && res.status < 300 && (code === '00' || code === null) && preAuthToken) {
     return result('PRE_AUTH', request, OUTCOME.OK, {
       ...base, preAuthToken,
-      // ASSUMED names for the account holder the biller returns
-      customerName: pick(res.data, ['customerName', 'accountName', 'billerCustomerName', 'name', 'customer.name']),
+      // Confirmed in test mode: the biller's details come back in additionalData
+      customerName: pick(res.data, ['additionalData.CUSTOMER_NAME', 'customerName']),
     });
   }
   if (res.status >= 500 || code === '91') return result('PRE_AUTH', request, OUTCOME.UNAVAILABLE, base);
@@ -188,10 +188,11 @@ async function auth(req) {
   const base = {
     httpStatus: res.status, responseCode: code, message: messageOf(res.data),
     raw: res.data, livemode: livemodeOf(res.headers), ms: res.ms,
-    // ASSUMED names
-    reference: pick(res.data, ['reference', 'transactionReference', 'transactionId', 'rechargelyReference']),
-    token:     pick(res.data, ['token', 'electricityToken', 'zesaToken', 'voucher', 'pin']),
-    units:     pick(res.data, ['units', 'kwh']),
+    // Confirmed in test mode (Dec 2026): reference at the top level, biller details in additionalData
+    reference: pick(res.data, ['transactionReferenceNumber', 'reference']),
+    receiptNumber: pick(res.data, ['additionalData.RECEIPT_NUMBER']),
+    token:     pick(res.data, ['additionalData.TOKEN', 'token']),
+    units:     pick(res.data, ['additionalData.KWH', 'units']),
   };
 
   if (res.status === 200 && code === '00') return result('AUTH', request, OUTCOME.OK, base);

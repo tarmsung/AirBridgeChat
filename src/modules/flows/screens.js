@@ -12,6 +12,12 @@ const sessions = require('./sessions');
 const PREAUTH_TIMEOUT_MS = () => Number(process.env.FLOW_PREAUTH_TIMEOUT_MS || 4000); // Meta wants < 1s; keep this short
 
 const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
+const { referenceKind } = require('../catalogue/references');
+const KIND_LABELS = { PHONE: 'Mobile number', METER: 'Meter number', SMARTCARD: 'Smartcard number', POLICY: 'Policy number', ACCOUNT: 'Account number' };
+const shortLabel = (view) => {
+  const l = view.label.replace(/^\w/, (c) => c.toUpperCase());
+  return l.length <= 20 ? l : KIND_LABELS[referenceKind(view.product.category)];
+};
 
 async function serviceScreen(extra = {}) {
   const categories = (await ordering.categoriesMenu()).map((c) => ({
@@ -44,7 +50,8 @@ async function detailsScreen(session, extra = {}) {
     data: {
       product_title: clip(view.product.name, 80),
       price_text: view.priceText,
-      reference_label: clip(view.label.replace(/^\w/, (c) => c.toUpperCase()), 20),
+      // Flow input labels are limited to 20 characters
+      reference_label: shortLabel(view),
       reference_helper: clip(view.helper, 80),
       reference_init: session.reference || '',
       needs_amount: view.needsAmount,
@@ -82,7 +89,11 @@ async function handle(req) {
       if (!cat) return serviceScreen({ error_message: 'Choose a service' });
       const billers = await ordering.billersMenu(cat.id);
       const only = billers.length === 1 ? billers[0].id : null;
-      const s = await sessions.update(token, { category: cat.id, categoryTitle: cat.title, biller: only });
+      // A new service asks for a different kind of number: don't carry the last one over
+      const changed = session.category && session.category !== cat.id;
+      const s = await sessions.update(token, {
+        category: cat.id, categoryTitle: cat.title, biller: only, ...(changed ? { reference: '' } : {}),
+      });
       return productScreen(s, only);
     }
 

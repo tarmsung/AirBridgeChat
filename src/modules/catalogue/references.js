@@ -44,7 +44,7 @@ function validateReference(product, input) {
     if (!r.valid) return { ok: false, error: r.error };
     const expected = billerNetwork(product.biller);
     if (expected && r.network !== expected) {
-      return { ok: false, error: `That number is on ${cap(r.network)}, but this is a ${cap(expected)} product.` };
+      return { ok: false, error: `That number is on ${cap(r.network)}, but this is ${expected === 'ECONET' ? 'an' : 'a'} ${cap(expected)} product.` };
     }
     return { ok: true, value: r.normalised, display: `0${r.normalised.slice(3)}` };
   }

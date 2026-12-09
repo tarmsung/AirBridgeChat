@@ -21,7 +21,7 @@ async function sendOrderFlow(waId) {
     interactive: {
       type: 'flow',
       header: { type: 'text', text: 'AirBridge' },
-      body: { text: 'Airtime, ZESA, bundles and bills, paid with EcoCash.\n\nPrefer typing? Reply *menu*.' },
+      body: { text: 'ZESA tokens, bills, airtime and data, all in one chat.\n\nPrefer typing? Reply *menu*.' },
       footer: { text: 'Takes about a minute' },
       action: {
         name: 'flow',

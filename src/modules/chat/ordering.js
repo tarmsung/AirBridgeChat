@@ -26,6 +26,10 @@ const localPhone = (n) => (n && String(n).startsWith('263') ? `0${String(n).slic
 
 // ─── Menus ───────────────────────────────────────────────────────────────────
 
+// Every menu is shown in alphabetical order of what the customer sees
+// (numbers inside names sort naturally: 2GB before 10GB)
+const byTitle = (a, b) => a.title.localeCompare(b.title, 'en', { sensitivity: 'base', numeric: true });
+
 async function categoriesMenu() {
   const cats = await catalogue.listCategories();
   const out = [];
@@ -33,14 +37,14 @@ async function categoriesMenu() {
     const billers = await catalogue.listBillers(c.category);
     out.push({
       id: c.category, title: c.display_name,
-      description: billers.map((b) => catalogue.titleCase(b.biller)).join(', ').slice(0, 72),
+      description: billers.map((b) => catalogue.billerTitle(b.biller)).join(', ').slice(0, 72),
     });
   }
-  return out;
+  return out.sort(byTitle);
 }
 
 async function billersMenu(category) {
-  return (await catalogue.listBillers(category)).map((b) => ({ id: b.biller, title: catalogue.titleCase(b.biller) }));
+  return (await catalogue.listBillers(category)).map((b) => ({ id: b.biller, title: catalogue.billerTitle(b.biller) })).sort(byTitle);
 }
 
 function priceText(product, limits) {
@@ -50,9 +54,12 @@ function priceText(product, limits) {
 }
 
 async function productsMenu(category, biller, isNew = true) {
-  return (await catalogue.listProducts(category, biller)).map((p) => ({
-    id: String(p.id), title: p.name, description: priceText(p, catalogue.amountLimits(p, isNew)),
-  }));
+  // Titles get cut short in menus (24 chars in lists, 30 in the Flow), so a long
+  // name is repeated in full after the price
+  return (await catalogue.listProducts(category, biller)).map((p) => {
+    const price = priceText(p, catalogue.amountLimits(p, isNew));
+    return { id: String(p.id), title: p.name, description: p.name.length > 24 ? `${price} · ${p.name}` : price };
+  }).sort(byTitle);
 }
 
 /** What the details step needs to show for a product, or null if it's not sellable. */
