@@ -1,321 +1,122 @@
 # AirBridge 🌉
 
-> Production-ready WhatsApp airtime chatbot for Zimbabwe — EcoCash payments to any Zim mobile network.
+WhatsApp shop for Zimbabwe: customers buy airtime, data bundles, ZESA tokens and
+bill payments from Rechargely's catalogue, pay with EcoCash, and get their
+receipt (and token) in the chat. Orders are fulfilled from AirBridge's
+Rechargely USD wallet.
 
-AirBridge lets EcoCash users buy airtime for **Econet**, **NetOne**, or **Telecel** numbers by chatting on WhatsApp. Payment is collected via EcoCash's Direct Merchant API (USSD push), and airtime is dispatched automatically from pre-purchased float.
+See [PROJECT_STATE.md](PROJECT_STATE.md) for the full picture, open questions and to-dos.
 
----
+## Architecture
 
-## Table of Contents
+Three processes, one Postgres, one Redis:
 
-- [Architecture Overview](#architecture-overview)
-- [Prerequisites](#prerequisites)
-- [Setup](#setup)
-- [Running Locally](#running-locally)
-- [Configuration Reference](#configuration-reference)
-- [Conversation Flow](#conversation-flow)
-- [Admin API](#admin-api)
-- [Production Checklist](#production-checklist)
-- [File Structure](#file-structure)
-
----
-
-## Architecture Overview
+| Process | Start | Does | If it's down |
+|---|---|---|---|
+| `src/app/api.js` | `npm start` | WhatsApp webhook, Flow endpoint, EcoCash callback, admin API | Meta/EcoCash retry |
+| `src/app/worker.js` | `npm run start:worker` | Fulfils PAID orders through Rechargely (BullMQ `fulfil`) | Jobs wait in Redis |
+| `src/app/scheduler.js` | `npm run start:scheduler` | EcoCash poll + expiry, stale-order check, wallet check, catalogue sync, daily summary. **Run one copy.** | Alerts/clean-up run late |
 
 ```
-WhatsApp User
-     │  (WhatsApp Cloud API)
-     ▼
-┌─────────────────┐
-│  Express Server  │  POST /webhook/whatsapp
-│                  │  GET  /webhook/whatsapp  (verification)
-│                  │  POST /webhook/ecocash   (payment callback)
-│                  │  GET  /admin/*           (admin API)
-└────────┬─────────┘
-         │
-         ├── Bot Router & Step Handlers ──► Redis (session store)
-         │
-         ├── EcoCash Payment Service ──────► EcoCash API (USSD push)
-         │
-         └── BullMQ Queue ──────────────────► Redis (job queue)
-                  │
-                  ▼
-         ┌────────────────┐
-         │ Dispatch Worker │ ──► Network Recharge API
-         │                │ ──► PostgreSQL (transactions, float)
-         └────────────────┘
+Customer ─WhatsApp─► api ─► chat (Flow or list menu) ─► pre-auth (Rechargely) ─► EcoCash USSD push
+EcoCash callback/poll ─► PAID ─► fulfil queue ─► worker: FULFILLING ─► auth (once) ─► receipt
 ```
 
-### Key Design Decisions
+## Code layout
 
-| Decision | Rationale |
-|---|---|
-| **BullMQ queue for dispatch** | Airtime dispatch is never done inline. Queue gives retries, backoff, and separation of concerns. |
-| **Redis session hashes** | O(1) reads per message, sliding TTL, and atomic HINCRBY for retry counter. |
-| **FOR UPDATE row lock in debit_float()** | Prevents double-spend when multiple workers process jobs concurrently. |
-| **merchantRef stored pre-payment** | If the process crashes after initiating payment but before the callback, the ref can be recovered from the session. |
-| **Immediate 200 on webhooks** | Both Meta and EcoCash retry if they don't get 200 within their timeout. Processing happens asynchronously after ACK. |
-| **HMAC-SHA256 on EcoCash callbacks** | Prevents fraudulent payment notifications from triggering airtime dispatch. |
-
----
-
-## Prerequisites
-
-- Node.js >= 18.0.0
-- PostgreSQL >= 14
-- Redis >= 6
-- A Meta Developer account with a WhatsApp Business App configured
-- EcoCash Direct Merchant API credentials
-- A publicly reachable HTTPS URL (ngrok works for local dev)
-
----
+```
+src/
+  app/        api.js · worker.js · scheduler.js · scheduledJobs.js
+  modules/
+    chat/              router (entry), menu (text/list fallback), ordering (shared rules), session
+    flows/             WhatsApp Flow endpoint, screens, encryption, sessions, send
+    catalogue/         Rechargely product sync, fees, limits; reference validation
+    messaging/         Cloud API client + webhook
+    orders/            order rows, status transitions + audit log
+    payments-ecocash/  EcoCash API, callback, reconcilePayment
+    fulfilment/        Rechargely client, fulfil queue + worker, review
+    receipts/  customers/  wallet/  refunds/  alerts/  admin/
+  shared/     config, db, redis, phone, ids
+  db/         migrate.js + migrations/*.sql
+flow/         airbridge_order_flow.json (upload to Meta)
+test/         unit tests; test/integration = end-to-end with fake Rechargely/EcoCash/WhatsApp
+```
 
 ## Setup
 
-### 1. Clone and install dependencies
+Node 18+, PostgreSQL 14+, Redis 5+ (6.2+ recommended for BullMQ).
 
 ```bash
-git clone <repo-url>
-cd airbridge
 npm install
+cp .env.example .env      # fill in
+npm run migrate           # applies src/db/migrations in order; safe to re-run
 ```
 
-### 2. Configure environment
+Then start the three processes (`npm run dev`, `npm run dev:worker`, `npm run dev:scheduler` while developing).
+
+**Catalogue:** the scheduler syncs Rechargely's products hourly. New products arrive
+**switched off**; enable what you sell:
 
 ```bash
-cp .env.example .env
-# Edit .env with your actual credentials
+curl -X POST localhost:3000/admin/catalogue/sync -H "X-Admin-Key: $ADMIN_API_KEY"
+curl -X PATCH localhost:3000/admin/catalogue/products/9 -H "X-Admin-Key: $ADMIN_API_KEY" \
+     -H "Content-Type: application/json" -d '{"enabled": true}'
 ```
 
-### 3. Create the database
+**Wallet:** record each Rechargely Fund Account top-up so the ledger matches:
+`POST /admin/wallet/topup {"amount": 100, "reference": "<fund ref>"}`.
 
-```bash
-createdb airbridge
-npm run migrate
-# or manually: psql $DATABASE_URL -f src/db/migrations/001_initial.sql
-```
+### WhatsApp Cloud API
 
-### 4. Seed initial float balances (optional)
+1. Meta app with WhatsApp; webhook URL `https://<host>/webhook/whatsapp`, verify token = `WHATSAPP_VERIFY_TOKEN`; subscribe to `messages`.
+2. Fill in `WHATSAPP_*` in `.env`.
 
-The migration already inserts float accounts with $0.00 balance.
-Top them up via the admin API before going live:
+### WhatsApp Flow (order form)
 
-```bash
-curl -X POST http://localhost:3000/admin/float/topup \
-  -H "X-Admin-Key: your_admin_key" \
-  -H "Content-Type: application/json" \
-  -d '{"network":"ECONET","amount":100,"reference":"initial-topup-001"}'
-```
+1. Create a key pair (keep `private.pem` out of git — `*.pem` is ignored):
+   ```bash
+   openssl genrsa -des3 -out private.pem 2048
+   openssl rsa -in private.pem -outform PEM -pubout -out public.pem
+   ```
+2. Upload the public key: `POST https://graph.facebook.com/v23.0/{PHONE_NUMBER_ID}/whatsapp_business_encryption` with form field `business_public_key`.
+3. Create the Flow in WhatsApp Manager from `flow/airbridge_order_flow.json`, endpoint `https://<host>/whatsapp/flows`.
+4. Set `WA_ORDER_FLOW_ID`, `FLOW_PRIVATE_KEY` (one line, `\n` for newlines), `FLOW_PRIVATE_KEY_PASSPHRASE`. Keep `WA_FLOW_MODE=draft` until the Flow is published.
 
-### 5. Configure WhatsApp webhook
+With `WA_ORDER_FLOW_ID` empty the bot uses the text/list menu only. Customers can always type **menu** for it.
 
-1. Go to Meta Developer Console → Your App → WhatsApp → Configuration
-2. Set webhook URL to: `https://your-domain.com/webhook/whatsapp`
-3. Set verify token to match `WHATSAPP_VERIFY_TOKEN` in your `.env`
-4. Subscribe to the `messages` webhook field
+## Chat commands
 
----
+`hi` — order (Flow, or menu) · `menu` — text/list menu · `token` — resend last ZESA token · `cancel` — start over
 
-## Running Locally
+## Order statuses
 
-```bash
-# Development (auto-restart on change)
-npm run dev
+`PENDING` → `PAID` → `FULFILLING` → `DISPATCHED`
+Other ends: `EXPIRED`, `FAILED` (payment), `PROCESSING` (Rechargely 202), `NEEDS_REVIEW` (auth outcome unknown),
+`REFUND_DUE` → `REFUNDED`.
 
-# Production
-npm start
+Auth is sent **once**. `FULFILLING` is saved before it; anything unclear goes to `NEEDS_REVIEW` for a person to check in the Rechargely Transactions report — never retried automatically.
 
-# Run dispatch worker in a separate process (optional)
-npm run worker
-```
+## Admin API (`X-Admin-Key` header)
 
-> **Tip:** Use [ngrok](https://ngrok.com) to expose your local server for webhook testing:
-> ```bash
-> ngrok http 3000
-> ```
-> Then set `ECOCASH_CALLBACK_URL` and update the Meta webhook URL to your ngrok URL.
-
----
-
-## Configuration Reference
-
-| Variable | Description |
+| | |
 |---|---|
-| `PORT` | HTTP server port (default: 3000) |
-| `DATABASE_URL` | PostgreSQL connection string |
-| `REDIS_URL` | Redis connection string |
-| `WHATSAPP_TOKEN` | Meta Graph API Bearer token |
-| `WHATSAPP_PHONE_NUMBER_ID` | WhatsApp Business phone number ID |
-| `WHATSAPP_VERIFY_TOKEN` | Your chosen token for webhook verification |
-| `OPS_WHATSAPP_NUMBER` | Ops WhatsApp number for alerts (2637XXXXXXXX) |
-| `ECOCASH_BASE_URL` | EcoCash API base URL |
-| `ECOCASH_CLIENT_ID` | OAuth2 client ID |
-| `ECOCASH_CLIENT_SECRET` | OAuth2 client secret |
-| `ECOCASH_MERCHANT_CODE` | Your EcoCash merchant code |
-| `ECOCASH_MERCHANT_PIN` | Your EcoCash merchant PIN |
-| `ECOCASH_MERCHANT_NUMBER` | Your EcoCash merchant phone number |
-| `ECOCASH_CALLBACK_URL` | Public HTTPS URL for payment callbacks |
-| `ECOCASH_WEBHOOK_SECRET` | Shared secret for HMAC-SHA256 callback verification |
-| `ADMIN_API_KEY` | Secret key for admin routes (X-Admin-Key header) |
-| `OPS_EMAIL` | Email address for ops alerts |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | SMTP server credentials |
+| `GET /admin/dashboard` | wallet, orders by status, last 24h |
+| `GET /admin/orders?status=A,B` · `GET /admin/orders/:ref` | orders; one order with every Rechargely attempt |
+| `GET /admin/review` · `POST /admin/orders/:ref/resolve` | `{outcome: DISPATCHED\|REFUND_DUE, note, fulfilmentRef?, token?}` |
+| `GET /admin/refunds` · `POST /admin/orders/:ref/refunded` | `{refundRef, note?}` |
+| `GET /admin/wallet` · `POST /admin/wallet/topup` · `/adjust` · `/low-water-mark` | wallet ledger |
+| `GET /admin/catalogue` · `POST /admin/catalogue/sync` | products |
+| `PATCH /admin/catalogue/products/:id` | `enabled, fee_fixed, fee_percent, max_amount_override, sort_order` |
+| `PATCH /admin/catalogue/categories/:cat` | `display_name, fee_fixed, fee_percent, max_amount, sort_order` |
 
----
+## Tests
 
-## Conversation Flow
-
-```
-User says "hi"
-        │
-        ▼
-    GREETING ──────────────────────────────────────────────────────────────────┐
-        │ "Welcome! Enter recipient number:"                                    │
-        ▼                                                                      │
-COLLECT_RECIPIENT                                                               │
-        │ Validates Zimbabwe number, detects network                           │
-        │ Checks float availability (silently blocks if critical)              │
-        ▼                                                                      │
- CONFIRM_NETWORK                                                                │
-        │ Shows number + network, asks yes/no                                  │
-        ▼                                                                      │
-  COLLECT_AMOUNT                                                                │
-        │ Validates $0.50–$50.00 USD                                           │
-        │ Calculates platform fee (ECONET=$0.00, others=$0.10)                 │
-        ▼                                                                      │
-  CONFIRM_ORDER                                                                 │
-        │ Shows order summary with fee breakdown                               │
-        │ On "confirm":                                                        │
-        │   1. Generates merchantRef                                           │
-        │   2. Inserts PENDING transaction in DB                               │
-        │   3. Initiates EcoCash USSD push                                    │
-        ▼                                                                      │
- AWAITING_PAYMENT                                                               │
-        │ (EcoCash callback or poll fallback)                                  │
-        │                                                                      │
-        ├── PAID ──► BullMQ job enqueued ──► airtime dispatched               │
-        │                    │                                                 │
-        │                    └─ "✅ Airtime Sent!" WhatsApp message            │
-        │                                                                      │
-        └── FAILED ──► Customer notified ──► Ops alerted                      │
-                                                                               │
-At any step: "cancel"/"0"/"menu"/"stop" ──────────────────────────────────────┘
+```bash
+npm test                    # unit tests
+npm run test:integration    # end to end: needs Postgres + Redis 5+
 ```
 
-**Retry policy:** 3 invalid inputs per step → session destroyed, user prompted to restart.
-
----
-
-## Admin API
-
-All admin routes require the `X-Admin-Key` header.
-
-### `POST /admin/float/topup`
-Credit a float account after purchasing pre-paid airtime from a network.
-
-```json
-{
-  "network": "ECONET",
-  "amount": 50.00,
-  "reference": "topup-invoice-2024-001"
-}
-```
-
-### `GET /admin/float/balances`
-Returns current balance, low water mark, and zone (HEALTHY/WARNING/CRITICAL) for all networks.
-
-### `GET /admin/transactions?limit=20&offset=0&status=FAILED`
-Paginated transaction list. Optional `status` filter.
-
-### `GET /admin/dashboard`
-Aggregate stats (pending/paid/dispatched/failed counts) + float summary.
-
-### `GET /health`
-Health check endpoint (no auth required).
-
----
-
-## Float Zones & Alerts
-
-| Zone | Condition | Action |
-|---|---|---|
-| HEALTHY | balance > $30 | Clear block flag |
-| WARNING | $5 < balance ≤ $30 | Alert ops (15-min cooldown) |
-| CRITICAL | balance ≤ $5 | Alert ops (5-min cooldown) + block new orders |
-
-Zones are checked:
-- After every successful airtime dispatch (debit)
-- Every 5 minutes via cron
-- After every float topup (via admin API)
-
----
-
-## Fee Structure
-
-| Destination Network | Platform Fee | Example: $2 airtime |
-|---|---|---|
-| Econet | $0.00 | Total: $2.00 |
-| NetOne | $0.10 | Total: $2.10 |
-| Telecel | $0.10 | Total: $2.10 |
-
-The fee is shown as a separate line item in the order summary.
-
----
-
-## Production Checklist
-
-- [ ] Set all environment variables in your deployment platform
-- [ ] Run the database migration
-- [ ] Seed float accounts with initial balance via admin API
-- [ ] Configure WhatsApp webhook URL in Meta Developer Console
-- [ ] Register EcoCash callback URL with EcoCash merchant support
-- [ ] Configure `ECOCASH_WEBHOOK_SECRET` to match what EcoCash sends
-- [ ] Replace stub dispatch functions in `src/services/airtimeDispatch.js` with real API calls
-- [ ] Set up process manager (PM2, systemd, or Docker) for auto-restart
-- [ ] Set up log aggregation (Papertrail, Datadog, etc.)
-- [ ] Configure SSL/TLS termination (required for WhatsApp and EcoCash webhooks)
-- [ ] Set up database backups
-- [ ] Monitor Redis memory usage (sessions auto-expire but keys can accumulate)
-
----
-
-## File Structure
-
-```
-airbridge/
-├── src/
-│   ├── bot/
-│   │   ├── messageRouter.js       # Routes messages by session step
-│   │   └── stepHandlers.js        # One handler per conversation state
-│   ├── services/
-│   │   ├── redisClient.js         # Singleton ioredis client
-│   │   ├── sessionManager.js      # Redis session CRUD with sliding TTL
-│   │   ├── floatManager.js        # Float debit/credit/zone evaluation
-│   │   ├── alertService.js        # WhatsApp + email ops alerts
-│   │   ├── ecocashTokenManager.js # OAuth2 token fetch + Redis cache
-│   │   ├── ecocashPaymentService.js # Initiate payment + poll fallback
-│   │   └── airtimeDispatch.js     # Route to correct network API ⚠️ replace stubs
-│   ├── workers/
-│   │   └── dispatchWorker.js      # BullMQ worker: dispatch + retry
-│   ├── controllers/
-│   │   ├── webhookController.js   # EcoCash callback handler
-│   │   └── whatsappController.js  # WhatsApp webhook handler
-│   ├── routes/
-│   │   ├── webhook.js             # POST /webhook/ecocash
-│   │   ├── whatsapp.js            # POST/GET /webhook/whatsapp
-│   │   └── admin.js               # Admin routes
-│   ├── db/
-│   │   ├── index.js               # PostgreSQL pool
-│   │   └── migrations/
-│   │       └── 001_initial.sql    # Full schema
-│   ├── cron/
-│   │   └── floatMonitor.js        # node-cron schedules
-│   ├── utils/
-│   │   ├── phoneUtils.js          # Zimbabwe number normalisation
-│   │   └── idempotency.js         # merchantRef generation
-│   └── index.js                   # App entry point
-├── .env.example
-├── package.json
-└── README.md
-```
-
-> ⚠️ **`src/services/airtimeDispatch.js`** contains stub implementations for the network recharge APIs. You must replace these with real HTTP calls to Econet, NetOne, and Telecel's respective APIs before going live.
+The integration suite creates its own `airbridge_test` database (dropped and re-created each run) and uses
+Redis db 15 at `TEST_REDIS_URL` (default `redis://localhost:6380/15`). It runs every Rechargely test
+outcome (`…0000` invalid, `…0091` down, `…0005` refunded, `…0009` processing, a timeout) plus the Flow,
+the text menu, expiry, a worker crash and the wallet running dry.

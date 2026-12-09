@@ -1,0 +1,60 @@
+// src/modules/receipts/receipts.js
+// Customer-facing messages about an order's outcome, per category.
+
+const { referenceKind } = require('../catalogue/references');
+
+const usd = (v) => `$${Number(v).toFixed(2)}`;
+
+function displayRef(order) {
+  const r = order.bill_reference || '';
+  return referenceKind(order.category) === 'PHONE' && r.startsWith('263') ? `0${r.slice(3)}` : r;
+}
+
+/** Group a ZESA token into blocks of 4 for readability. */
+const groupToken = (t) => String(t).replace(/\s+/g, '').replace(/(\d{4})(?=\d)/g, '$1 ');
+
+/** Success receipt. `receipt` holds { reference, token, units } from Rechargely. */
+function success(order, receipt = {}) {
+  const kind = referenceKind(order.category);
+  const ref = receipt.reference ? `\n🔖 Ref: ${receipt.reference}` : '';
+  const tail = `\n\nThank you for using AirBridge! Reply *hi* to buy again.`;
+
+  if (kind === 'METER') {
+    return `⚡ *Electricity token*\n\n` +
+      `*${receipt.token ? groupToken(receipt.token) : 'Token sent by SMS'}*\n\n` +
+      `Meter: ${displayRef(order)}${order.biller_customer_name ? ` (${order.biller_customer_name})` : ''}\n` +
+      `Amount: ${usd(order.amount)}${receipt.units ? `\nUnits: ${receipt.units} kWh` : ''}${ref}\n\n` +
+      `Reply *token* any time to see it again.${tail}`;
+  }
+  if (/AIRTIME/.test(order.category)) {
+    return `✅ *Airtime sent!*\n\n📱 ${displayRef(order)} · ${order.biller}\n💵 ${usd(order.amount)}${ref}${tail}`;
+  }
+  if (kind === 'PHONE') {
+    return `✅ *Bundle sent!*\n\n📦 ${order.product_name}\n📱 ${displayRef(order)}${ref}${tail}`;
+  }
+  if (kind === 'SMARTCARD') {
+    return `✅ *${order.biller} paid!*\n\n📺 ${order.product_name}\nSmartcard: ${displayRef(order)}` +
+      `${order.biller_customer_name ? ` (${order.biller_customer_name})` : ''}\n💵 ${usd(order.amount)}${ref}${tail}`;
+  }
+  return `✅ *Payment made!*\n\n🏢 ${order.biller} · ${order.product_name}\nAccount: ${displayRef(order)}` +
+    `${order.biller_customer_name ? ` (${order.biller_customer_name})` : ''}\n💵 ${usd(order.amount)}${ref}${tail}`;
+}
+
+const refundDue = (order) =>
+  `❌ *We couldn't complete your order*\n\n${order.product_name} for ${displayRef(order)} was not delivered.\n\n` +
+  `Your ${usd(order.total_charge)} will be refunded to EcoCash ${order.payer_number ? `0${String(order.payer_number).slice(3)}` : ''}. ` +
+  `We'll message you when it's done.\n\nRef: ${order.merchant_ref}`;
+
+const inProgress = (order) =>
+  `⏳ Your payment for ${order.product_name} (${displayRef(order)}) is being processed by the biller.\n\n` +
+  `We'll message you as soon as it's confirmed. Ref: ${order.merchant_ref}`;
+
+const underReview = (order) =>
+  `⏳ We're confirming your ${order.product_name} order for ${displayRef(order)} with the biller.\n\n` +
+  `This can take a little while. We'll message you with the result. Ref: ${order.merchant_ref}`;
+
+const refunded = (order) =>
+  `💸 Your refund of ${usd(order.total_charge)} for order ${order.merchant_ref} has been sent to EcoCash.` +
+  `${order.refund_ref ? `\nEcoCash ref: ${order.refund_ref}` : ''}`;
+
+module.exports = { success, refundDue, inProgress, underReview, refunded, displayRef, groupToken };
