@@ -12,3 +12,6 @@ dump.rdb
 # WhatsApp Flow keys — never commit
 *.pem
 flow/keys/
+
+# Output of npm run rechargely:test
+rechargely-test-results.json

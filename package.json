@@ -12,7 +12,8 @@
     "dev:scheduler": "nodemon src/app/scheduler.js",
     "migrate": "node src/db/migrate.js",
     "test": "node --test \"test/**/*.test.js\"",
-    "test:integration": "node --test test/integration/e2e.suite.js"
+    "test:integration": "node --test test/integration/e2e.suite.js",
+    "rechargely:test": "node scripts/rechargely-test-run.js"
   },
   "engines": {
     "node": ">=18.0.0"
