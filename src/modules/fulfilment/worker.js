@@ -52,7 +52,7 @@ async function applyAuthResult(order, r) {
   const ref = order.merchant_ref;
   try {
     if (r.outcome === OUTCOME.OK) {
-      const receipt = { reference: r.reference || null, token: r.token || null, units: r.units || null };
+      const receipt = { reference: r.reference || null, receiptNumber: r.receiptNumber || null, token: r.token || null, units: r.units || null };
       const done = await orders.transition(ref, STATUS.FULFILLING, STATUS.DISPATCHED, {
         set: { fulfilment_ref: receipt.reference, receipt: JSON.stringify(receipt) }, by: 'worker',
         meta: { responseCode: r.responseCode },

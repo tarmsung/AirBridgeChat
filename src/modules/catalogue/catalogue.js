@@ -7,8 +7,10 @@
 //    marked available=false (hidden) rather than deleted.
 //  - Only USD products are sold for now (EcoCash and the wallet are USD).
 //
-// Rechargely's product JSON shape is only partly known, so normalise() reads
-// several possible field names. The raw product is always kept in `raw`.
+// normalise() reads the field names Rechargely returned in test mode (Dec 2026):
+// id, description, productName, category, billerName, currency, pricingType,
+// productPrice, minAmount, maxAmount, refName, status, maintenance. Older
+// guessed names are kept as fallbacks. The raw product is always kept in `raw`.
 
 const db = require('../../shared/db');
 const { settings } = require('../../shared/config');
@@ -17,6 +19,36 @@ const { pick } = require('../fulfilment/rechargely');
 const SELLING_CURRENCY = 'USD';
 
 const upper = (v) => String(v ?? '').trim().toUpperCase();
+
+// How each Rechargely category is shown and ordered (ZESA and bills first).
+// Only used when a category is first seen; after that category_settings wins.
+const CATEGORY_DEFAULTS = {
+  ELECTRICITY:   { name: 'ZESA tokens', sort: 1 },
+  COUNCILS:      { name: 'Council & water bills', sort: 2 },
+  ENTERTAINMENT: { name: 'DStv subscriptions', sort: 3 },
+  INSURANCE:     { name: 'Funeral insurance', sort: 4 },
+  INTERNET_DATA: { name: 'Internet bills', sort: 5 },
+  AIRTIME:       { name: 'Airtime', sort: 6 },
+  DATA:          { name: 'Data bundles', sort: 7 },
+  WHATSAPP:      { name: 'WhatsApp bundles', sort: 8 },
+  VOICE:         { name: 'Voice bundles', sort: 9 },
+  SMS:           { name: 'SMS bundles', sort: 10 },
+};
+
+// Display names for billers that titleCase gets wrong
+const BILLER_TITLES = { ECONET: 'Econet', NETONE: 'NetOne', TELECEL: 'Telecel', DSTV: 'DStv', ZESA: 'ZESA', ZOL: 'ZOL' };
+const billerTitle = (b) => BILLER_TITLES[upper(b)] || titleCase(b);
+
+const PHONE_CATEGORY = /AIRTIME|DATA|VOICE|WHATSAPP|SMS/;
+const NETWORK_IN_NAME = /\b(ECONET|NETONE|TELECEL)\b/;
+
+/** Tidy a product name: "WhatsApp_Weekly_USD_480MB $2" → "WhatsApp Weekly USD 480MB". */
+function cleanName(s) {
+  return String(s).replace(/_/g, ' ')
+    .replace(/^\s*\$\d+(\.\d+)?\s*=\s*/, '')     // "$0.20 = Voice Daily…"
+    .replace(/\s*\$\d+(\.\d+)?\s*$/, '')          // "…5GB $9.00"
+    .replace(/\s+/g, ' ').trim();
+}
 const money = (v) => {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Number(n.toFixed(2)) : null;
@@ -26,19 +58,29 @@ const money = (v) => {
 function normalise(raw) {
   const id = Number(pick(raw, ['productId', 'id']));
   const category = upper(pick(raw, ['category.code', 'category.name', 'categoryCode', 'category', 'productCategory']));
-  const biller = upper(pick(raw, ['provider.name', 'provider.code', 'biller.name', 'billerName', 'providerName', 'provider', 'biller']));
-  const name = String(pick(raw, ['name', 'productName', 'displayName', 'description']) || `Product ${id}`);
+  // "Econet Airtime" / "Netone Airtime" are network names, also used for their data bundles.
+  // Phone bundles are grouped by the network in "name": in test mode Econet's bundles
+  // carry billerName "ZOL" but name "Econet USD".
+  const network = PHONE_CATEGORY.test(category) ? (upper(raw?.name).match(NETWORK_IN_NAME) || [])[1] : null;
+  const biller = network || upper(pick(raw, ['billerName', 'provider.name', 'biller.name', 'providerName', 'provider', 'biller']))
+    .replace(/\s+AIRTIME$/, '');
+  // "name" is often just the network ("Econet"); description/productName say what it is
+  const name = cleanName(pick(raw, ['description', 'productName', 'name', 'displayName']) || `Product ${id}`);
   const currency = upper(pick(raw, ['currency.code', 'currencyCode', 'currency']) || 'USD');
-  const variable = pick(raw, ['metadata.variableAmount', 'metadata.allowCustomAmount', 'variableAmount', 'metadata.amountType']);
-  const isVariable = variable === true || upper(variable) === 'VARIABLE' || upper(variable) === 'TRUE' || /AIRTIME/.test(category);
-  const price = money(pick(raw, ['fixedAmount', 'metadata.fixedAmount', 'price', 'metadata.price', 'amount']));
+  const price = money(pick(raw, ['productPrice', 'fixedAmount', 'metadata.fixedAmount', 'price', 'amount']));
+  const pricing = upper(pick(raw, ['pricingType', 'metadata.amountType']));
+  // FIXED with a price is a bundle; everything else (VARIABLE, or ZESA's null) takes an amount
+  const isVariable = !(pricing === 'FIXED' && price) || /AIRTIME/.test(category);
+  const label = pick(raw, ['refName', 'metadata.referenceLabel', 'referenceLabel']);
+  const status = upper(pick(raw, ['status']) || 'ACTIVE');
 
   return {
     id, category, biller, name, currency,
     fixed_price: isVariable ? null : price,
     min_amount: money(pick(raw, ['metadata.minAmount', 'metadata.min', 'minAmount', 'minimumAmount'])),
     max_amount: money(pick(raw, ['metadata.maxAmount', 'metadata.max', 'maxAmount', 'maximumAmount'])),
-    reference_label: pick(raw, ['metadata.referenceLabel', 'metadata.billReferenceLabel', 'referenceLabel']) || null,
+    reference_label: label ? String(label).trim().toLowerCase().replace(/\bzesa\b/, 'ZESA') : null,
+    available: status === 'ACTIVE' && raw?.maintenance !== true,
   };
 }
 
@@ -59,20 +101,20 @@ async function sync(fetchProducts) {
       const { rows } = await client.query(
         `INSERT INTO products (id, category, biller, name, currency, fixed_price, min_amount, max_amount,
                                reference_label, raw, available, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,NOW())
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
          ON CONFLICT (id) DO UPDATE SET
            category = EXCLUDED.category, biller = EXCLUDED.biller, name = EXCLUDED.name,
            currency = EXCLUDED.currency, fixed_price = EXCLUDED.fixed_price,
            min_amount = EXCLUDED.min_amount, max_amount = EXCLUDED.max_amount,
            reference_label = EXCLUDED.reference_label, raw = EXCLUDED.raw,
-           available = TRUE, synced_at = NOW()
+           available = EXCLUDED.available, synced_at = NOW()
          RETURNING (xmax = 0) AS inserted`,
         [p.id, p.category, p.biller, p.name, p.currency, p.fixed_price, p.min_amount, p.max_amount,
-          p.reference_label, JSON.stringify(p.raw)]);
+          p.reference_label, JSON.stringify(p.raw), p.available]);
       if (rows[0].inserted) created++;
       await client.query(
-        `INSERT INTO category_settings (category, display_name) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-        [p.category, titleCase(p.category)]);
+        `INSERT INTO category_settings (category, display_name, sort_order) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+        [p.category, CATEGORY_DEFAULTS[p.category]?.name || titleCase(p.category), CATEGORY_DEFAULTS[p.category]?.sort || 100]);
     }
     const ids = products.map((p) => p.id);
     const hidden = await client.query(
@@ -88,7 +130,7 @@ async function sync(fetchProducts) {
 }
 
 function titleCase(s) {
-  return String(s).toLowerCase().replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  return String(s).toLowerCase().replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()).replace(/ (Of|And|The) /g, (m) => m.toLowerCase());
 }
 
 // ─── Menu queries (only enabled, available, USD) ─────────────────────────────
@@ -150,12 +192,13 @@ function amountLimits(product, isNewCustomer) {
     settings.maxOrderAmount(), isNewCustomer ? settings.newCustomerMaxAmount() : null,
   ].filter((v) => v != null).map(Number);
   return {
-    min: Number(product.min_amount || (/AIRTIME/.test(product.category) ? 0.5 : 1)),
+    // Rechargely sends minimums like 0 or 0.01: never go below our own floor
+    min: Math.max(Number(product.min_amount || 0), /AIRTIME/.test(product.category) ? 0.5 : 1),
     max: Math.min(...caps),
   };
 }
 
 module.exports = {
   normalise, sync, listCategories, listBillers, listProducts, getSellable,
-  feeFor, amountLimits, titleCase, SELLING_CURRENCY,
+  feeFor, amountLimits, titleCase, billerTitle, cleanName, CATEGORY_DEFAULTS, SELLING_CURRENCY,
 };

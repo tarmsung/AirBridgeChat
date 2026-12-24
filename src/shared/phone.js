@@ -4,56 +4,17 @@
 // e.g.  0771234567  →  2637XXXXXXXX
 
 /**
- * Prefix → network map for Zimbabwe mobile numbers.
- * Keys are 4-digit local prefixes (e.g. "0771").
- * The detectNetwork() function extracts '0' + digits[3..5] from the
- * normalised 2637XXXXXXXX format, producing a 4-digit key.
- *
- * NOTE: NetOne and Telecel prefixes are pending — update when confirmed.
+ * Network by local prefix. Zimbabwe allocates whole ranges per operator
+ * (no number portability): 077x, 078x and 079x Econet, 071x NetOne, 073x Telecel.
+ * Econet opened 079 in September 2026 when 077 and 078 filled up.
+ * Earlier this list had single 4-digit prefixes and missed 0780, 0781, 0788
+ * and 0789, so real Econet numbers were refused.
  */
-const NETWORK_PREFIXES = {
-  // ── Econet ────────────────────────────────────────────
-  '0770': 'ECONET',
-  '0771': 'ECONET',
-  '0772': 'ECONET',
-  '0773': 'ECONET',
-  '0774': 'ECONET',
-  '0775': 'ECONET',
-  '0776': 'ECONET',
-  '0777': 'ECONET',
-  '0778': 'ECONET',
-  '0779': 'ECONET',
-  '0782': 'ECONET',
-  '0783': 'ECONET',
-  '0784': 'ECONET',
-  '0785': 'ECONET',
-  '0786': 'ECONET',
-  '0787': 'ECONET',
+const NETWORK_RANGES = { '077': 'ECONET', '078': 'ECONET', '079': 'ECONET', '071': 'NETONE', '073': 'TELECEL' };
 
-  // ── NetOne ────────────────────────────────────────────
-  '0710': 'NETONE',
-  '0711': 'NETONE',
-  '0712': 'NETONE',
-  '0713': 'NETONE',
-  '0714': 'NETONE',
-  '0715': 'NETONE',
-  '0716': 'NETONE',
-  '0717': 'NETONE',
-  '0718': 'NETONE',
-  '0719': 'NETONE',
-
-  // ── Telecel ───────────────────────────────────────────
-  '0730': 'TELECEL',
-  '0731': 'TELECEL',
-  '0732': 'TELECEL',
-  '0733': 'TELECEL',
-  '0734': 'TELECEL',
-  '0735': 'TELECEL',
-  '0736': 'TELECEL',
-  '0737': 'TELECEL',
-  '0738': 'TELECEL',
-  '0739': 'TELECEL',
-};
+// Kept for callers that list prefixes: every 4-digit prefix in the ranges above
+const NETWORK_PREFIXES = Object.fromEntries(Object.entries(NETWORK_RANGES)
+  .flatMap(([r, n]) => Array.from({ length: 10 }, (_, d) => [`${r}${d}`, n])));
 
 /**
  * Normalise a Zimbabwe mobile number to the 2637XXXXXXXX format.
@@ -74,9 +35,11 @@ function normalisePhone(raw) {
   // Strip all non-digit characters (spaces, dashes, +, brackets …)
   let digits = String(raw).replace(/\D/g, '');
 
-  // Leading 263 already present
+  // International prefix typed as 00: 00263…
+  if (digits.startsWith('00263')) digits = digits.slice(2);
+  // Leading 263 already present (also "+263 0771…", where people keep the 0)
   if (digits.startsWith('263')) {
-    // Keep as-is; will be validated below
+    if (digits.length === 13 && digits[3] === '0') digits = '263' + digits.slice(4);
   } else if (digits.startsWith('0')) {
     // Local format: 0XXXXXXXXX → 263XXXXXXXXX
     digits = '263' + digits.slice(1);
@@ -102,9 +65,8 @@ function normalisePhone(raw) {
 function detectNetwork(normalised) {
   if (!normalised || normalised.length !== 12) return null;
 
-  // Local prefix = digits 3-5 (0-indexed), e.g. "263" + "071" + "234567"
-  const prefix = '0' + normalised.slice(3, 6);
-  return NETWORK_PREFIXES[prefix] || null;
+  // Local range = "0" + digits 3-4, e.g. "263" + "71" + "1234567" → "071"
+  return NETWORK_RANGES['0' + normalised.slice(3, 5)] || null;
 }
 
 /**
@@ -116,18 +78,18 @@ function detectNetwork(normalised) {
 function validateZimPhone(raw) {
   const normalised = normalisePhone(raw);
   if (!normalised) {
-    return { valid: false, error: 'Could not parse as a phone number.' };
+    return { valid: false, error: 'That doesn\'t look like a mobile number. Send it like 0771234567.' };
   }
 
   const network = detectNetwork(normalised);
   if (!network) {
     return {
       valid: false,
-      error: 'Number prefix not recognised as Econet, NetOne, or Telecel.',
+      error: 'That isn\'t an Econet (077/078/079), NetOne (071) or Telecel (073) number.',
     };
   }
 
   return { valid: true, normalised, network };
 }
 
-module.exports = { normalisePhone, detectNetwork, validateZimPhone, NETWORK_PREFIXES };
+module.exports = { normalisePhone, detectNetwork, validateZimPhone, NETWORK_PREFIXES, NETWORK_RANGES };

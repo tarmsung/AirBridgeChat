@@ -2,6 +2,7 @@
 // Customer-facing messages about an order's outcome, per category.
 
 const { referenceKind } = require('../catalogue/references');
+const { billerTitle } = require('../catalogue/catalogue');
 
 const usd = (v) => `$${Number(v).toFixed(2)}`;
 
@@ -11,7 +12,7 @@ function displayRef(order) {
 }
 
 /** Group a ZESA token into blocks of 4 for readability. */
-const groupToken = (t) => String(t).replace(/\s+/g, '').replace(/(\d{4})(?=\d)/g, '$1 ');
+const groupToken = (t) => String(t).replace(/[\s-]+/g, '').replace(/(\d{4})(?=\d)/g, '$1 ');
 
 /** Success receipt. `receipt` holds { reference, token, units } from Rechargely. */
 function success(order, receipt = {}) {
@@ -27,17 +28,19 @@ function success(order, receipt = {}) {
       `Reply *token* any time to see it again.${tail}`;
   }
   if (/AIRTIME/.test(order.category)) {
-    return `✅ *Airtime sent!*\n\n📱 ${displayRef(order)} · ${order.biller}\n💵 ${usd(order.amount)}${ref}${tail}`;
+    return `✅ *Airtime sent!*\n\n📱 ${displayRef(order)} · ${billerTitle(order.biller)}\n💵 ${usd(order.amount)}${ref}${tail}`;
   }
   if (kind === 'PHONE') {
     return `✅ *Bundle sent!*\n\n📦 ${order.product_name}\n📱 ${displayRef(order)}${ref}${tail}`;
   }
   if (kind === 'SMARTCARD') {
-    return `✅ *${order.biller} paid!*\n\n📺 ${order.product_name}\nSmartcard: ${displayRef(order)}` +
+    return `✅ *${billerTitle(order.biller)} paid!*\n\n📺 ${order.product_name}\nSmartcard: ${displayRef(order)}` +
       `${order.biller_customer_name ? ` (${order.biller_customer_name})` : ''}\n💵 ${usd(order.amount)}${ref}${tail}`;
   }
-  return `✅ *Payment made!*\n\n🏢 ${order.biller} · ${order.product_name}\nAccount: ${displayRef(order)}` +
-    `${order.biller_customer_name ? ` (${order.biller_customer_name})` : ''}\n💵 ${usd(order.amount)}${ref}${tail}`;
+  // Prepaid water (City of Harare) returns a token like ZESA does
+  const token = receipt.token ? `\n🔑 Token: *${groupToken(receipt.token)}*` : '';
+  return `✅ *Payment made!*\n\n🏢 ${billerTitle(order.biller)} · ${order.product_name}\nAccount: ${displayRef(order)}` +
+    `${order.biller_customer_name ? ` (${order.biller_customer_name})` : ''}\n💵 ${usd(order.amount)}${token}${ref}${tail}`;
 }
 
 const refundDue = (order) =>

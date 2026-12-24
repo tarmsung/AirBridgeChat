@@ -15,3 +15,6 @@ flow/keys/
 
 # Output of npm run rechargely:test
 rechargely-test-results.json
+
+# Local WhatsApp-only test settings
+.env.whatsapp-test

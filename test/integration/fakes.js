@@ -11,12 +11,21 @@
 
 const http = require('http');
 
+// Same shape as Rechargely's real GET /public/products/product/all (test mode, Dec 2026)
+const P = (id, category, billerName, name, description, currency, extra = {}) => ({
+  id, name, description, refName: 'Mobile Number', billFormat: 'format', category, status: 'ACTIVE', billerName,
+  currency, productPrice: null, productName: null, providerCode: null, pricingType: 'VARIABLE',
+  minAmount: null, maxAmount: null, queryCustomerInfo: false, requiresVoucher: false, maintenance: false, ...extra,
+});
 const PRODUCTS = [
-  { productId: 9,  category: { code: 'AIRTIME' }, provider: { name: 'ECONET' },  name: 'Econet Airtime USD',  currency: 'USD', metadata: { minAmount: 0.5, maxAmount: 50 } },
-  { productId: 12, category: { code: 'AIRTIME' }, provider: { name: 'NETONE' },  name: 'Netone Airtime USD',  currency: 'USD' },
-  { productId: 42, category: { code: 'ELECTRICITY' }, provider: { name: 'ZETDC' }, name: 'Prepaid Electricity USD', currency: 'USD', metadata: { variableAmount: true, minAmount: 1, maxAmount: 100 } },
-  { productId: 41, category: { code: 'DATA' }, provider: { name: 'ECONET' }, name: 'Private WiFi Bundle 5GB', currency: 'USD', fixedAmount: 9 },
-  { productId: 157, category: { code: 'AIRTIME' }, provider: { name: 'TELECEL' }, name: 'Telecel Airtime ZWG', currency: 'ZWG' },
+  P(9, 'AIRTIME', 'Econet Airtime', 'Econet', 'Econet Airtime USD', 'USD', { minAmount: 0.5, maxAmount: 50 }),
+  P(12, 'AIRTIME', 'Netone Airtime', 'Netone', 'Netone Airtime USD', 'USD'),
+  P(42, 'ELECTRICITY', 'ZESA', 'ZETDC_PPE', 'Prepaid Electricity USD', 'USD',
+    { refName: 'Zesa Meter Number', billFormat: 'Token', pricingType: null, minAmount: 1, maxAmount: 100, queryCustomerInfo: true }),
+  // Econet bundles come back with billerName "ZOL" but name "Econet USD"
+  P(41, 'DATA', 'ZOL', 'Econet USD', 'Private WiFi Bundle 5GB', 'USD',
+    { productName: 'Private WiFi Bundle 5GB $9.00', productPrice: 9, pricingType: 'FIXED' }),
+  P(157, 'AIRTIME', 'Telecel', 'Telecel', 'Telecel Airtime ZWG', 'ZWG'),
 ];
 
 function startFakes() {
