@@ -1,15 +1,16 @@
-# AirBridge production stack. Run from /opt/airbridge on the server:
-#   docker compose up -d --build
-# Settings and secrets live in /opt/airbridge/.env (never committed);
-# each app reads it itself through dotenv.
+# AirBridge production stack. /opt/airbridge on the server is a checkout of
+# the GitHub repo; update it with deploy/update.sh, or by hand:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+# Settings and secrets live in /opt/airbridge/.env and postgres.env (never
+# committed); each app reads .env itself through dotenv.
 name: airbridge
 
 x-app: &app
-  build: .
+  build: ..
   image: airbridge-app
   restart: unless-stopped
   volumes:
-    - ./.env:/app/.env:ro
+    - ../.env:/app/.env:ro
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }
@@ -21,7 +22,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
-    env_file: ./postgres.env
+    env_file: ../postgres.env
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
