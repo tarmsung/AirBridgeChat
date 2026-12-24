@@ -1,33 +1,37 @@
 {
   "name": "airbridge",
   "version": "1.0.0",
-  "description": "Production-ready WhatsApp airtime chatbot for Zimbabwe — EcoCash payments to any Zim network",
-  "main": "src/index.js",
+  "description": "WhatsApp (Cloud API) airtime chatbot for Zimbabwe — EcoCash payments to any Zim network",
+  "main": "src/app/api.js",
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "nodemon src/index.js",
-    "migrate": "psql $DATABASE_URL -f src/db/migrations/001_initial.sql",
-    "worker": "node src/workers/dispatchWorker.js"
+    "start": "node src/app/api.js",
+    "start:worker": "node src/app/worker.js",
+    "start:scheduler": "node src/app/scheduler.js",
+    "dev": "nodemon src/app/api.js",
+    "dev:worker": "nodemon src/app/worker.js",
+    "dev:scheduler": "nodemon src/app/scheduler.js",
+    "migrate": "node src/db/migrate.js",
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:integration": "node --test test/integration/e2e.suite.js",
+    "rechargely:test": "node scripts/rechargely-test-run.js",
+    "dev:whatsapp": "nodemon --exec \"node -r dotenv/config src/app/api.js dotenv_config_path=.env.whatsapp-test\""
   },
   "engines": {
     "node": ">=18.0.0"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.9",
+    "axios": "^1.7.2",
     "bullmq": "^5.7.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "helmet": "^7.1.0",
     "ioredis": "^5.3.2",
+    "morgan": "^1.10.0",
     "node-cron": "^3.0.3",
     "nodemailer": "^6.9.13",
     "pg": "^8.11.5",
-    "pino": "^9.2.0",
-    "qrcode-terminal": "^0.12.0",
-    "uuid": "^9.0.1",
-    "axios": "^1.7.2",
-    "morgan": "^1.10.0"
+    "uuid": "^9.0.1"
   },
   "devDependencies": {
     "nodemon": "^3.1.0"

@@ -6,3 +6,18 @@ redis5/
 .DS_Store
 *.sqlite
 *.db
+dump.rdb
+*.rdb
+
+# WhatsApp Flow keys — never commit
+*.pem
+flow/keys/
+
+# Output of npm run rechargely:test
+rechargely-test-results.json
+
+# Local WhatsApp-only test settings
+.env.whatsapp-test
+
+# Server-only database settings
+postgres.env

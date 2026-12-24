@@ -1,0 +1,229 @@
+// src/modules/chat/ordering.js
+// The order rules, shared by the WhatsApp Flow (modules/flows) and the
+// text/list menu (chat/menu.js), so both ways of ordering behave the same.
+//
+//   menus      → categoriesMenu, billersMenu, productsMenu, productView
+//   check      → checkDetails: reference format, amount limits, EcoCash number,
+//                wallet cover, supplier status, then Rechargely pre-auth
+//   place      → placeOrder: save the PENDING order, send the EcoCash USSD push
+
+const crypto = require('crypto');
+const redis = require('../../shared/redis');
+const { settings } = require('../../shared/config');
+const { validateZimPhone } = require('../../shared/phone');
+const catalogue = require('../catalogue/catalogue');
+const { validateReference, referenceLabel, referenceKind } = require('../catalogue/references');
+const rechargely = require('../fulfilment/rechargely');
+const wallet = require('../wallet/wallet');
+const orders = require('../orders/orders');
+const customers = require('../customers/customers');
+const { initiatePayment } = require('../payments-ecocash/ecocash');
+const { alertOps } = require('../alerts/ops');
+
+const SUPPLIER_DOWN_KEY = 'supplier:down';
+const usd = (n) => `$${Number(n).toFixed(2)}`;
+const localPhone = (n) => (n && String(n).startsWith('263') ? `0${String(n).slice(3)}` : n);
+
+// ─── Menus ───────────────────────────────────────────────────────────────────
+
+// Every menu is shown in alphabetical order of what the customer sees
+// (numbers inside names sort naturally: 2GB before 10GB)
+const byTitle = (a, b) => a.title.localeCompare(b.title, 'en', { sensitivity: 'base', numeric: true });
+
+async function categoriesMenu() {
+  const cats = await catalogue.listCategories();
+  const out = [];
+  for (const c of cats) {
+    const billers = await catalogue.listBillers(c.category);
+    out.push({
+      id: c.category, title: c.display_name,
+      description: billers.map((b) => catalogue.billerTitle(b.biller)).join(', ').slice(0, 72),
+    });
+  }
+  return out.sort(byTitle);
+}
+
+async function billersMenu(category) {
+  return (await catalogue.listBillers(category)).map((b) => ({ id: b.biller, title: catalogue.billerTitle(b.biller) })).sort(byTitle);
+}
+
+function priceText(product, limits) {
+  return product.fixed_price != null
+    ? usd(product.fixed_price)
+    : `Any amount from ${usd(limits.min)} to ${usd(limits.max)}`;
+}
+
+async function productsMenu(category, biller, isNew = true) {
+  // Titles get cut short in menus (24 chars in lists, 30 in the Flow), so a long
+  // name is repeated in full after the price
+  return (await catalogue.listProducts(category, biller)).map((p) => {
+    const price = priceText(p, catalogue.amountLimits(p, isNew));
+    return { id: String(p.id), title: p.name, description: p.name.length > 24 ? `${price} · ${p.name}` : price };
+  }).sort(byTitle);
+}
+
+/** What the details step needs to show for a product, or null if it's not sellable. */
+async function productView(productId, isNew) {
+  const product = await catalogue.getSellable(productId);
+  if (!product) return null;
+  const limits = catalogue.amountLimits(product, isNew);
+  const label = referenceLabel(product);
+  const kind = referenceKind(product.category);
+  return {
+    product, limits, label,
+    priceText: priceText(product, limits),
+    needsAmount: product.fixed_price == null,
+    helper: kind === 'PHONE' ? `The number to top up, e.g. 0771234567`
+      : kind === 'METER' ? 'Your ZESA prepaid meter number'
+        : kind === 'SMARTCARD' ? 'The number on your smartcard' : 'As shown on your bill or card',
+  };
+}
+
+// ─── Check details + pre-auth ────────────────────────────────────────────────
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => { timer = setTimeout(() => resolve({ outcome: 'TIMEOUT' }), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Validate what the customer entered and run pre-auth.
+ * @param {object} d
+ * @param {string} d.waId            - customer's WhatsApp number (2637…)
+ * @param {string|number} d.productId
+ * @param {string} d.reference
+ * @param {string|number} [d.amount] - ignored for fixed-price products
+ * @param {string} d.ecocash         - EcoCash number that will pay
+ * @param {number} [d.preAuthTimeoutMs] - give up waiting (the worker pre-auths later)
+ * @returns {Promise<{ok:false, field, error} | {ok:true, draft, summary}>}
+ */
+async function checkDetails(d) {
+  const customer = await customers.upsert(d.waId);
+  const isNew = await customers.isNew(customer.id);
+  const view = await productView(d.productId, isNew);
+  if (!view) return { ok: false, field: 'product', error: 'That product is no longer available. Please choose again.' };
+  const { product, limits } = view;
+
+  const ref = validateReference(product, d.reference);
+  if (!ref.ok) return { ok: false, field: 'reference', error: ref.error };
+
+  const payer = validateZimPhone(d.ecocash);
+  if (!payer.valid || payer.network !== 'ECONET') {
+    return { ok: false, field: 'ecocash', error: 'Enter an Econet number registered for EcoCash.' };
+  }
+
+  const amount = product.fixed_price != null ? Number(product.fixed_price) : Math.round(Number(d.amount) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < limits.min || amount > limits.max) {
+    return { ok: false, field: 'amount', error: `Amount must be ${usd(limits.min)} to ${usd(limits.max)}.` };
+  }
+
+  if (await redis.get(SUPPLIER_DOWN_KEY)) {
+    return { ok: false, field: 'product', error: `${product.name} isn't available right now. Please try again in a few minutes.` };
+  }
+  if (!(await wallet.canCover(amount))) {
+    await wallet.evaluate().catch(() => {});
+    await alertOps({ key: 'wallet:order-refused', cooldownSeconds: 600, subject: 'Orders refused: wallet low',
+      message: `🛑 A $${amount.toFixed(2)} order was refused because the Rechargely wallet can't cover it. Top up.` });
+    return { ok: false, field: 'product', error: `Sorry, ${product.name} is temporarily unavailable. Please try later.` };
+  }
+
+  const fee = catalogue.feeFor(product, amount);
+  const draft = {
+    customerId: customer.id, waId: d.waId, productId: product.id, productName: product.name,
+    category: product.category, biller: product.biller, billReference: ref.value, referenceDisplay: ref.display,
+    referenceLabel: view.label, amount, fee, totalCharge: Number((amount + fee).toFixed(2)),
+    payerNumber: payer.normalised, customerMobile: d.waId,
+    requestId: null, preAuthToken: null, preAuthAt: null, billerCustomerName: null,
+  };
+
+  // Pre-auth: catches a wrong number/meter before EcoCash takes any money
+  const requestId = crypto.randomUUID();
+  const r = await withTimeout(rechargely.preAuth({
+    requestId, productId: product.id, amount, billReference: ref.value, customerMobile: d.waId,
+  }), d.preAuthTimeoutMs || settings.rechargelyTimeoutMs());
+
+  if (r.outcome === rechargely.OUTCOME.INVALID) {
+    return { ok: false, field: 'reference',
+      error: `The ${view.label} wasn't accepted by ${catalogue.titleCase(product.biller)}. Please check it and try again.` };
+  }
+  if (r.outcome === rechargely.OUTCOME.UNAVAILABLE) {
+    if (r.httpStatus >= 500 || r.responseCode === '91') {
+      await redis.set(SUPPLIER_DOWN_KEY, '1', 'EX', settings.supplierDownMinutes() * 60);
+      await alertOps({ key: 'supplier:down', cooldownSeconds: 900, subject: 'Rechargely unavailable',
+        message: `⚠️ Rechargely pre-auth failed (HTTP ${r.httpStatus} code ${r.responseCode}). New orders paused for ${settings.supplierDownMinutes()} min.` });
+    }
+    return { ok: false, field: 'product', error: `${product.name} isn't available right now. Please try again in a few minutes.` };
+  }
+  if (r.outcome === rechargely.OUTCOME.OK) {
+    Object.assign(draft, { requestId, preAuthToken: r.preAuthToken, preAuthAt: Date.now(),
+      billerCustomerName: r.customerName ? String(r.customerName).slice(0, 200) : null });
+  }
+  // TIMEOUT: carry on; the worker pre-auths before auth, and refunds if it fails
+
+  return {
+    ok: true, draft,
+    summary: {
+      accountLine: draft.billerCustomerName ? `Account: ${draft.billerCustomerName}`
+        : draft.preAuthToken ? 'Details checked with the provider'
+          : 'Details will be checked before your order is sent',
+      productLine: `${product.name} to ${ref.display}`,
+      amountLine: `Amount: ${usd(amount)}`,
+      feeLine: `Fee: ${usd(fee)}`,
+      totalLine: `Total: ${usd(draft.totalCharge)}`,
+      ecocashLine: `Pay from EcoCash ${localPhone(payer.normalised)}`,
+    },
+  };
+}
+
+/** Text version of the summary for chat. */
+function summaryText(summary) {
+  return `📋 *Check before you pay*\n\n*${summary.accountLine}*\n${summary.productLine}\n` +
+    `${summary.amountLine}\n${summary.feeLine}\n*${summary.totalLine}*\n${summary.ecocashLine}`;
+}
+
+// ─── Place the order ─────────────────────────────────────────────────────────
+
+/**
+ * Save the PENDING order and send the EcoCash USSD push.
+ * @param {object} draft        - from checkDetails()
+ * @param {string} merchantRef  - order id (EcoCash sourceReference)
+ * @returns {Promise<{ok: boolean, text: string}>} message for the customer
+ */
+async function placeOrder(draft, merchantRef) {
+  // Re-check: product, price and wallet may have changed since the summary
+  const product = await catalogue.getSellable(draft.productId);
+  if (!product || (product.fixed_price != null && Number(product.fixed_price) !== Number(draft.amount))) {
+    return { ok: false, text: '⚠️ That product or its price changed. Reply *hi* to start again.' };
+  }
+  if (!(await wallet.canCover(draft.amount))) {
+    return { ok: false, text: `Sorry, ${product.name} is temporarily unavailable. Please try later.` };
+  }
+
+  await orders.create({ ...draft, merchantRef });
+  try {
+    await initiatePayment({
+      merchantRef, customerPhone: draft.payerNumber, amount: draft.totalCharge,
+      description: `AirBridge ${draft.productName} ${draft.referenceDisplay}`.slice(0, 100),
+    });
+  } catch (err) {
+    console.error(`[Order] EcoCash push failed for ${merchantRef}: ${err.message}`);
+    await orders.transition(merchantRef, orders.STATUS.PENDING, orders.STATUS.FAILED, {
+      by: 'ordering', meta: { error: 'EcoCash initiation failed' },
+    });
+    return { ok: false, text: '❌ We couldn\'t start the EcoCash payment. You have not been charged. Reply *hi* to try again.' };
+  }
+
+  return {
+    ok: true,
+    text: `⏳ *Approve the payment on your phone*\n\nAn EcoCash prompt for *${usd(draft.totalCharge)}* has been sent to ` +
+      `${localPhone(draft.payerNumber)}.\n\n🔖 Ref: ${merchantRef}\n⏳ Expires in ${settings.paymentTimeoutMinutes()} minutes`,
+  };
+}
+
+module.exports = {
+  categoriesMenu, billersMenu, productsMenu, productView, checkDetails, summaryText, placeOrder,
+  localPhone, usd, SUPPLIER_DOWN_KEY,
+};

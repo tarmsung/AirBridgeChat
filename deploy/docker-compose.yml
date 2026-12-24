@@ -1,0 +1,71 @@
+# AirBridge production stack. /opt/airbridge on the server is a checkout of
+# the GitHub repo; update it with deploy/update.sh, or by hand:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+# Settings and secrets live in /opt/airbridge/.env and postgres.env (never
+# committed); each app reads .env itself through dotenv.
+name: airbridge
+
+x-app: &app
+  build: ..
+  image: airbridge-app
+  restart: unless-stopped
+  volumes:
+    - ../.env:/app/.env:ro
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: ../postgres.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["node", "src/db/migrate.js"]
+
+  api:
+    <<: *app
+    command: ["node", "src/app/api.js"]
+    ports:
+      - "127.0.0.1:3030:3000"   # nginx proxies airbridgeinfo.duckdns.org to this
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    <<: *app
+    command: ["node", "src/app/worker.js"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  scheduler:
+    <<: *app
+    command: ["node", "src/app/scheduler.js"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+volumes:
+  pgdata:
+  redisdata:
