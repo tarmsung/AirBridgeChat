@@ -44,7 +44,7 @@ async function toRefundDue(order, reason, by) {
   await sendText(moved.whatsapp_number, receipts.refundDue(moved));
   await destroySession(moved.whatsapp_number);
   await alertOps({ subject: `Refund due ${moved.merchant_ref}`,
-    message: `💸 REFUND DUE\n${describe(moved)}\nPay back $${Number(moved.total_charge).toFixed(2)} to EcoCash ${moved.payer_number}\nReason: ${reason}` });
+    message: `💸 REFUND DUE\n${describe(moved)}\nPay back $${Number(moved.total_charge).toFixed(2)} to ${receipts.paidWith(moved)} (${moved.payment_provider || 'ecocash'} ref ${moved.payment_ref || moved.ecocash_ref || '-'})\nReason: ${reason}` });
 }
 
 /** Map one auth result onto the order. Never throws. */

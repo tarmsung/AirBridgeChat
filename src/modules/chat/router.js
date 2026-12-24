@@ -1,7 +1,7 @@
 // src/modules/chat/router.js
 // Entry point for every incoming WhatsApp message.
 //
-//   Flow completion (nfm_reply)  → place the order, send the EcoCash push
+//   Flow completion (nfm_reply)  → place the order, start the payment
 //   hi / hello / order / new chat → send the order Flow (or the menu if Flows are off)
 //   menu                          → text/list menu (fallback)
 //   token                         → resend the last ZESA token
@@ -48,7 +48,7 @@ async function routeMessage(phone, text, displayName, extra = {}) {
       return;
     }
     const placed = await ordering.placeOrder(completion.draft, completion.merchantRef);
-    await reply(phone, [{ type: 'text', text: placed.text }]);
+    await reply(phone, placed.messages);
     if (placed.ok) await setSession(phone, { step: 'AWAITING_PAYMENT', merchantRef: completion.merchantRef });
     return;
   }
@@ -60,7 +60,7 @@ async function routeMessage(phone, text, displayName, extra = {}) {
     const s = await getSession(phone);
     await destroySession(phone);
     const note = s?.step === 'AWAITING_PAYMENT'
-      ? 'If you already approved the EcoCash prompt, your order will still go through.\n\n' : '';
+      ? 'If you already paid, your order will still go through.\n\n' : '';
     await reply(phone, [{ type: 'text', text: `🔄 Cancelled.\n\n${note}Reply *hi* to start a new order.` }]);
     return;
   }
@@ -85,8 +85,8 @@ async function routeMessage(phone, text, displayName, extra = {}) {
   if (!session || GREETINGS.has(lower)) {
     if (session?.step === 'AWAITING_PAYMENT') {
       await reply(phone, [{ type: 'text', text:
-        `⏳ We're still waiting for your EcoCash approval (Ref: ${session.merchantRef}).\n\n` +
-        'Check your phone for the prompt, or reply *cancel* to start over.' }]);
+        `⏳ We're still waiting for your payment (Ref: ${session.merchantRef.slice(0, 8)}).\n\n` +
+        'Finish paying with the prompt, code or link we sent, or reply *cancel* to start over.' }]);
       return;
     }
     await destroySession(phone);
@@ -96,7 +96,7 @@ async function routeMessage(phone, text, displayName, extra = {}) {
 
   if (session.step === 'AWAITING_PAYMENT') {
     await reply(phone, [{ type: 'text', text:
-      `⏳ Waiting for your EcoCash approval (Ref: ${session.merchantRef}). Reply *cancel* to start over.` }]);
+      `⏳ Waiting for your payment (Ref: ${session.merchantRef.slice(0, 8)}). Reply *cancel* to start over.` }]);
     return;
   }
 

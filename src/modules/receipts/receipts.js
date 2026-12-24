@@ -4,7 +4,16 @@
 const { referenceKind } = require('../catalogue/references');
 const { billerTitle } = require('../catalogue/catalogue');
 
+const { METHODS } = require('../payments/methods');
+
 const usd = (v) => `$${Number(v).toFixed(2)}`;
+
+/** "EcoCash 0771234567", "your InnBucks wallet", "your card"… */
+function paidWith(order) {
+  const m = METHODS.find((x) => x.id === (order.payment_method || 'ECOCASH')) || METHODS[0];
+  if (m.kind === 'PUSH') return `${m.title}${order.payer_number ? ` 0${String(order.payer_number).slice(3)}` : ''}`;
+  return m.id === 'CARD' ? 'the card you paid with' : `your ${m.title} wallet`;
+}
 
 function displayRef(order) {
   const r = order.bill_reference || '';
@@ -45,7 +54,7 @@ function success(order, receipt = {}) {
 
 const refundDue = (order) =>
   `❌ *We couldn't complete your order*\n\n${order.product_name} for ${displayRef(order)} was not delivered.\n\n` +
-  `Your ${usd(order.total_charge)} will be refunded to EcoCash ${order.payer_number ? `0${String(order.payer_number).slice(3)}` : ''}. ` +
+  `Your ${usd(order.total_charge)} will be refunded to ${paidWith(order)}. ` +
   `We'll message you when it's done.\n\nRef: ${order.merchant_ref}`;
 
 const inProgress = (order) =>
@@ -57,7 +66,7 @@ const underReview = (order) =>
   `This can take a little while. We'll message you with the result. Ref: ${order.merchant_ref}`;
 
 const refunded = (order) =>
-  `💸 Your refund of ${usd(order.total_charge)} for order ${order.merchant_ref} has been sent to EcoCash.` +
-  `${order.refund_ref ? `\nEcoCash ref: ${order.refund_ref}` : ''}`;
+  `💸 Your refund of ${usd(order.total_charge)} for order ${order.merchant_ref} has been sent to ${paidWith(order)}.` +
+  `${order.refund_ref ? `\nRefund ref: ${order.refund_ref}` : ''}`;
 
-module.exports = { success, refundDue, inProgress, underReview, refunded, displayRef, groupToken };
+module.exports = { paidWith, success, refundDue, inProgress, underReview, refunded, displayRef, groupToken };

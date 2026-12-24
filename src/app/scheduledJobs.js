@@ -8,11 +8,11 @@ const wallet = require('../modules/wallet/wallet');
 const catalogue = require('../modules/catalogue/catalogue');
 const rechargely = require('../modules/fulfilment/rechargely');
 const receipts = require('../modules/receipts/receipts');
-const { reconcilePayment } = require('../modules/payments-ecocash/payments');
+const { reconcilePayment } = require('../modules/payments/reconcile');
 const { sendText } = require('../modules/messaging/client');
 const { alertOps } = require('../modules/alerts/ops');
 
-/** Poll EcoCash for PENDING orders whose callback may be lost; expire old ones. */
+/** Ask the gateway about PENDING orders whose notice may be lost; expire old ones. */
 async function reconcilePendingPayments() {
   const { rows } = await db.query(
     `SELECT merchant_ref, created_at < NOW() - make_interval(mins => $2) AS overdue

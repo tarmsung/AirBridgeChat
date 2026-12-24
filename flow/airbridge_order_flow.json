@@ -2,9 +2,15 @@
   "version": "7.3",
   "data_api_version": "4.0",
   "routing_model": {
-    "SERVICE": ["PRODUCT"],
-    "PRODUCT": ["DETAILS"],
-    "DETAILS": ["CONFIRM"],
+    "SERVICE": [
+      "PRODUCT"
+    ],
+    "PRODUCT": [
+      "DETAILS"
+    ],
+    "DETAILS": [
+      "CONFIRM"
+    ],
     "CONFIRM": []
   },
   "screens": [
@@ -17,21 +23,38 @@
           "items": {
             "type": "object",
             "properties": {
-              "id": { "type": "string" },
-              "title": { "type": "string" },
-              "description": { "type": "string" }
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              }
             }
           },
           "__example__": [
-            { "id": "AIRTIME", "title": "Airtime", "description": "Econet, NetOne, Telecel" },
-            { "id": "ELECTRICITY", "title": "ZESA tokens", "description": "Prepaid electricity" }
+            {
+              "id": "AIRTIME",
+              "title": "Airtime",
+              "description": "Econet, NetOne, Telecel"
+            },
+            {
+              "id": "ELECTRICITY",
+              "title": "ZESA tokens",
+              "description": "Prepaid electricity"
+            }
           ]
         }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "What would you like to pay for?" },
+          {
+            "type": "TextHeading",
+            "text": "What would you like to pay for?"
+          },
           {
             "type": "RadioButtonsGroup",
             "name": "category",
@@ -57,42 +80,74 @@
       "id": "PRODUCT",
       "title": "Choose product",
       "data": {
-        "category_title": { "type": "string", "__example__": "Airtime" },
+        "category_title": {
+          "type": "string",
+          "__example__": "Airtime"
+        },
         "billers": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
-              "id": { "type": "string" },
-              "title": { "type": "string" }
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
             }
           },
           "__example__": [
-            { "id": "ECONET", "title": "Econet" },
-            { "id": "NETONE", "title": "NetOne" }
+            {
+              "id": "ECONET",
+              "title": "Econet"
+            },
+            {
+              "id": "NETONE",
+              "title": "NetOne"
+            }
           ]
         },
-        "selected_biller": { "type": "string", "__example__": "ECONET" },
+        "selected_biller": {
+          "type": "string",
+          "__example__": "ECONET"
+        },
         "products": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
-              "id": { "type": "string" },
-              "title": { "type": "string" },
-              "description": { "type": "string" }
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              }
             }
           },
           "__example__": [
-            { "id": "9", "title": "Econet Airtime USD", "description": "Any amount" }
+            {
+              "id": "9",
+              "title": "Econet Airtime USD",
+              "description": "Any amount"
+            }
           ]
         },
-        "has_products": { "type": "boolean", "__example__": true }
+        "has_products": {
+          "type": "boolean",
+          "__example__": true
+        }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextSubheading", "text": "${data.category_title}" },
+          {
+            "type": "TextSubheading",
+            "text": "${data.category_title}"
+          },
           {
             "type": "Dropdown",
             "name": "biller",
@@ -133,14 +188,19 @@
               }
             ],
             "else": [
-              { "type": "TextBody", "text": "Pick a provider to see its products." },
+              {
+                "type": "TextBody",
+                "text": "Pick a provider to see its products."
+              },
               {
                 "type": "Footer",
                 "label": "Next",
                 "enabled": false,
                 "on-click-action": {
                   "name": "data_exchange",
-                  "payload": { "action_type": "none" }
+                  "payload": {
+                    "action_type": "none"
+                  }
                 }
               }
             ]
@@ -152,19 +212,74 @@
       "id": "DETAILS",
       "title": "Your details",
       "data": {
-        "product_title": { "type": "string", "__example__": "Econet Airtime USD" },
-        "price_text": { "type": "string", "__example__": "Enter any amount from $0.50 to $50.00" },
-        "reference_label": { "type": "string", "__example__": "Mobile number" },
-        "reference_helper": { "type": "string", "__example__": "The number to top up, e.g. 0771234567" },
-        "reference_init": { "type": "string", "__example__": "" },
-        "needs_amount": { "type": "boolean", "__example__": true },
-        "ecocash_init": { "type": "string", "__example__": "0771234567" }
+        "product_title": {
+          "type": "string",
+          "__example__": "Econet Airtime USD"
+        },
+        "price_text": {
+          "type": "string",
+          "__example__": "Enter any amount from $0.50 to $50.00"
+        },
+        "reference_label": {
+          "type": "string",
+          "__example__": "Mobile number"
+        },
+        "reference_helper": {
+          "type": "string",
+          "__example__": "The number to top up, e.g. 0771234567"
+        },
+        "reference_init": {
+          "type": "string",
+          "__example__": ""
+        },
+        "needs_amount": {
+          "type": "boolean",
+          "__example__": true
+        },
+        "pay_methods": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          "__example__": [
+            {
+              "id": "ECOCASH",
+              "title": "EcoCash"
+            },
+            {
+              "id": "INNBUCKS",
+              "title": "InnBucks"
+            }
+          ]
+        },
+        "pay_method_init": {
+          "type": "string",
+          "__example__": "ECOCASH"
+        },
+        "payer_init": {
+          "type": "string",
+          "__example__": "0771234567"
+        }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextSubheading", "text": "${data.product_title}" },
-          { "type": "TextBody", "text": "${data.price_text}" },
+          {
+            "type": "TextSubheading",
+            "text": "${data.product_title}"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.price_text}"
+          },
           {
             "type": "TextInput",
             "name": "reference",
@@ -188,13 +303,21 @@
             ]
           },
           {
+            "type": "Dropdown",
+            "name": "pay_method",
+            "label": "Pay with",
+            "data-source": "${data.pay_methods}",
+            "init-value": "${data.pay_method_init}",
+            "required": true
+          },
+          {
             "type": "TextInput",
-            "name": "ecocash",
-            "label": "EcoCash number",
-            "helper-text": "The number that will pay",
+            "name": "payer",
+            "label": "Wallet number",
+            "helper-text": "Only for EcoCash or OneMoney: the number that pays",
             "input-type": "phone",
-            "required": true,
-            "init-value": "${data.ecocash_init}"
+            "required": false,
+            "init-value": "${data.payer_init}"
           },
           {
             "type": "Footer",
@@ -205,7 +328,8 @@
                 "action_type": "details_entered",
                 "reference": "${form.reference}",
                 "amount": "${form.amount}",
-                "ecocash": "${form.ecocash}"
+                "pay_method": "${form.pay_method}",
+                "payer": "${form.payer}"
               }
             }
           }
@@ -218,28 +342,83 @@
       "terminal": true,
       "success": true,
       "data": {
-        "account_name": { "type": "string", "__example__": "Account: T. MOYO" },
-        "product_line": { "type": "string", "__example__": "Econet Airtime USD to 0771234567" },
-        "amount_line": { "type": "string", "__example__": "Amount: $5.00" },
-        "fee_line": { "type": "string", "__example__": "Fee: $0.00" },
-        "total_line": { "type": "string", "__example__": "Total: $5.00" },
-        "ecocash_line": { "type": "string", "__example__": "Pay from EcoCash 0771234567" },
-        "order_id": { "type": "string", "__example__": "6f1c9a52-0000-0000-0000-000000000000" }
+        "account_name": {
+          "type": "string",
+          "__example__": "Account: T. MOYO"
+        },
+        "product_line": {
+          "type": "string",
+          "__example__": "Econet Airtime USD to 0771234567"
+        },
+        "amount_line": {
+          "type": "string",
+          "__example__": "Amount: $5.00"
+        },
+        "fee_line": {
+          "type": "string",
+          "__example__": "Fee: $0.00"
+        },
+        "total_line": {
+          "type": "string",
+          "__example__": "Total: $5.00"
+        },
+        "order_id": {
+          "type": "string",
+          "__example__": "6f1c9a52-0000-0000-0000-000000000000"
+        },
+        "pay_line": {
+          "type": "string",
+          "__example__": "Pay with EcoCash 0771234567"
+        },
+        "pay_note": {
+          "type": "string",
+          "__example__": "After you tap Pay, approve the EcoCash prompt on your phone."
+        },
+        "pay_label": {
+          "type": "string",
+          "__example__": "Pay $5.00 with EcoCash"
+        }
       },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          { "type": "TextHeading", "text": "Check before you pay" },
-          { "type": "TextBody", "text": "${data.account_name}", "font-weight": "bold" },
-          { "type": "TextBody", "text": "${data.product_line}" },
-          { "type": "TextBody", "text": "${data.amount_line}" },
-          { "type": "TextBody", "text": "${data.fee_line}" },
-          { "type": "TextBody", "text": "${data.total_line}", "font-weight": "bold" },
-          { "type": "TextBody", "text": "${data.ecocash_line}" },
-          { "type": "TextBody", "text": "After you tap Pay, approve the EcoCash prompt on your phone." },
+          {
+            "type": "TextHeading",
+            "text": "Check before you pay"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.account_name}",
+            "font-weight": "bold"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.product_line}"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.amount_line}"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.fee_line}"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.total_line}",
+            "font-weight": "bold"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.pay_line}"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.pay_note}"
+          },
           {
             "type": "Footer",
-            "label": "Pay with EcoCash",
+            "label": "${data.pay_label}",
             "on-click-action": {
               "name": "complete",
               "payload": {

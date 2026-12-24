@@ -58,6 +58,7 @@ async function post(body, to) {
  *   { type: 'buttons', text, buttons: [{ id, title }] }            (max 3)
  *   { type: 'list', text, button, sections: [{ title, rows: [{ id, title, description }] }] } (max 10 rows)
  *   { type: 'raw_interactive', interactive }                         (e.g. a Flow message)
+ *   { type: 'cta_url', text, button, url }                           (a message with one link button)
  *   A plain string is treated as text.
  */
 function toPayload(to, msg) {
@@ -66,6 +67,14 @@ function toPayload(to, msg) {
 
   if (m.type === 'raw_interactive') {
     return { ...base, type: 'interactive', interactive: m.interactive };
+  }
+
+  if (m.type === 'cta_url') {
+    return { ...base, type: 'interactive', interactive: {
+      type: 'cta_url',
+      body: { text: clip(m.text, LIMITS.body) },
+      action: { name: 'cta_url', parameters: { display_text: clip(m.button, 20), url: m.url } },
+    } };
   }
 
   if (m.type === 'buttons') {

@@ -55,7 +55,9 @@ async function detailsScreen(session, extra = {}) {
       reference_helper: clip(view.helper, 80),
       reference_init: session.reference || '',
       needs_amount: view.needsAmount,
-      ecocash_init: session.ecocash || ordering.localPhone(session.waId) || '',
+      pay_methods: ordering.paymentMethods().map((m) => ({ id: m.id, title: m.title })),
+      pay_method_init: session.payMethod || ordering.paymentMethods()[0].id,
+      payer_init: session.payer || ordering.localPhone(session.waId) || '',
       ...extra,
     },
   };
@@ -112,7 +114,11 @@ async function handle(req) {
     }
 
     case 'details_entered': {
-      const draftInput = { reference: String(data.reference || '').trim(), ecocash: String(data.ecocash || '').trim() };
+      const draftInput = {
+        reference: String(data.reference || '').trim(),
+        payMethod: String(data.pay_method || '').trim(),
+        payer: String(data.payer || data.ecocash || '').trim(),
+      };
       const check = await ordering.checkDetails({
         waId: session.waId, productId: session.productId, amount: data.amount,
         ...draftInput, preAuthTimeoutMs: PREAUTH_TIMEOUT_MS(),
@@ -128,7 +134,8 @@ async function handle(req) {
         screen: 'CONFIRM',
         data: {
           account_name: sum.accountLine, product_line: sum.productLine, amount_line: sum.amountLine,
-          fee_line: sum.feeLine, total_line: sum.totalLine, ecocash_line: sum.ecocashLine, order_id: token,
+          fee_line: sum.feeLine, total_line: sum.totalLine, pay_line: sum.payLine,
+          pay_note: sum.payNote, pay_label: sum.payLabel, order_id: token,
         },
       };
     }

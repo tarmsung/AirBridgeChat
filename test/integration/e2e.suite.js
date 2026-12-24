@@ -32,6 +32,8 @@ const env = (base) => ({
   ECOCASH_BASE_URL: `${base}/eco`, ECOCASH_API_KEY: 'eco', ECOCASH_CALLBACK_URL: 'http://x', ECOCASH_WEBHOOK_SECRET: 'whs',
   ADMIN_API_KEY: 'admin-key', OPS_WHATSAPP_NUMBER: '263770000001', OPS_EMAIL: '', SMTP_HOST: '',
   WA_ORDER_FLOW_ID: '', FLOW_PRIVATE_KEY: FLOW_KEY_PEM, FLOW_PREAUTH_TIMEOUT_MS: '4000', RECHARGELY_TIMEOUT_MS: '1500',
+  // Smile & Pay simulator is mounted; PAYMENT_PROVIDER stays ecocash until a test switches it
+  SMILEPAY_MODE: 'simulate', SMILEPAY_API_KEY: 'sp-key', SMILEPAY_WEBHOOK_SECRET: 'sp-secret', PUBLIC_BASE_URL: 'http://pay.test',
 });
 
 let m; // src modules
@@ -345,4 +347,129 @@ test('admin API: key required; dashboard and review list work', async () => {
   } finally {
     server.close();
   }
+});
+
+// ── Smile & Pay (simulated) ──────────────────────────────────────────────────
+
+async function withSmilepay(fn) {
+  const server = m.app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const saved = { ...process.env };
+  Object.assign(process.env, { PAYMENT_PROVIDER: 'smilepay', SMILEPAY_BASE_URL: `${base}/sim/smilepay`,
+    SMILEPAY_CALLBACK_URL: `${base}/webhook/smilepay` });
+  try { return await fn(base); } finally {
+    for (const k of ['PAYMENT_PROVIDER', 'SMILEPAY_BASE_URL', 'SMILEPAY_CALLBACK_URL']) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+    server.close();
+  }
+}
+
+/** Open the simulator page from the link the customer got, and press a button. */
+async function pressOnPayPage(base, from, action, extra = {}) {
+  const msg = fakes.state.sent.filter((x) => x.to === from).at(-1).body;
+  const url = new URL(msg.interactive.action.parameters.url);
+  const local = `${base}${url.pathname}${url.search}`;
+  const pageHtml = await (await fetch(local)).text();
+  const res = await fetch(local, { method: 'POST', body: new URLSearchParams({ action, ...extra }) });
+  return { pageHtml, resultHtml: await res.text(), msg };
+}
+
+async function waitStatus(ref, want, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if ((await statusOf(ref)) === want) return want; await new Promise((r) => setTimeout(r, 100)); }
+  return statusOf(ref);
+}
+
+test('smilepay: six ways to pay are offered; OneMoney needs a NetOne number', async () => {
+  await withSmilepay(async () => {
+    assert.deepStrictEqual(m.ordering.paymentMethods().map((x) => x.title),
+      ['EcoCash', 'InnBucks', "O'mari", 'OneMoney', 'SmileCash', 'Visa / Mastercard']);
+    const from = newCustomer();
+    const bad = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 2, payMethod: 'ONEMONEY', payer: from });
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual(bad.field, 'payer');
+    const ok = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 2, payMethod: 'ONEMONEY', payer: '0712345678' });
+    assert.ok(ok.ok);
+    assert.match(ok.summary.payLabel, /Pay \$\d+\.\d\d with OneMoney/);
+    const card = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 2, payMethod: 'CARD' });
+    assert.ok(card.ok, 'card needs no wallet number');
+    assert.strictEqual(card.draft.payerNumber, null);
+  });
+  assert.strictEqual(m.ordering.paymentMethods().length, 1, 'back to EcoCash only');
+});
+
+test('smilepay: InnBucks code → paid on the simulator → notice → delivered', async () => {
+  await withSmilepay(async (base) => {
+    const from = newCustomer();
+    const r = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 3, payMethod: 'INNBUCKS' });
+    assert.ok(r.ok, r.error);
+    const ref = crypto.randomUUID();
+    const placed = await m.ordering.placeOrder(r.draft, ref);
+    assert.ok(placed.ok, placed.text);
+    for (const msg of placed.messages) await require('../../src/modules/messaging/client').send(from, msg);
+    const order = await m.orders.getByRef(ref);
+    assert.strictEqual(order.payment_method, 'INNBUCKS');
+    assert.strictEqual(order.payment_provider, 'smilepay');
+    assert.match(order.payment_ref, /^SIM-/);
+
+    const { pageHtml, msg } = await pressOnPayPage(base, from, 'approve');
+    assert.strictEqual(msg.interactive.type, 'cta_url');
+    assert.match(msg.interactive.body.text, /InnBucks payment code/);
+    assert.match(pageHtml, /InnBucks app/);
+    assert.strictEqual(await waitStatus(ref, 'PAID'), 'PAID');
+    assert.match(lastTo(from).at(-1), /Payment received/);
+    assert.strictEqual((await m.worker.processJob({ data: { merchantRef: ref } })).outcome, 'OK');
+    assert.strictEqual(await statusOf(ref), 'DISPATCHED');
+  });
+});
+
+test('smilepay: EcoCash prompt needs a PIN; declined card fails with nothing charged', async () => {
+  await withSmilepay(async (base) => {
+    const from = newCustomer();
+    const send = require('../../src/modules/messaging/client').send;
+
+    const r1 = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 2, payMethod: 'ECOCASH', payer: from });
+    const ref1 = crypto.randomUUID();
+    const p1 = await m.ordering.placeOrder(r1.draft, ref1);
+    for (const msg of p1.messages) await send(from, msg);
+    const noPin = await pressOnPayPage(base, from, 'approve');
+    assert.match(noPin.pageHtml, /EcoCash prompt/);
+    assert.strictEqual(await statusOf(ref1), 'PENDING', 'no PIN, no payment');
+    await pressOnPayPage(base, from, 'approve', { pin: '1234' });
+    assert.strictEqual(await waitStatus(ref1, 'PAID'), 'PAID');
+
+    const from2 = newCustomer();
+    const r2 = await m.ordering.checkDetails({ waId: from2, productId: 9, reference: from2, amount: 2, payMethod: 'CARD' });
+    const ref2 = crypto.randomUUID();
+    const p2 = await m.ordering.placeOrder(r2.draft, ref2);
+    for (const msg of p2.messages) await send(from2, msg);
+    assert.match(p2.messages[0].button, /^Pay \$/);
+    const { resultHtml } = await pressOnPayPage(base, from2, 'decline');
+    assert.match(resultHtml, /Payment declined/);
+    assert.strictEqual(await waitStatus(ref2, 'FAILED'), 'FAILED');
+    assert.match(lastTo(from2).at(-1), /didn't go through/);
+  });
+});
+
+test('smilepay: unsigned or wrongly signed notices are ignored', async () => {
+  await withSmilepay(async (base) => {
+    const from = newCustomer();
+    const r = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 2, payMethod: 'SMILECASH' });
+    const ref = crypto.randomUUID();
+    await m.ordering.placeOrder(r.draft, ref);
+    const body = JSON.stringify({ orderReference: ref, status: 'PAID' });
+    for (const sig of [undefined, 'deadbeef']) {
+      await fetch(`${base}/webhook/smilepay`, { method: 'POST', body,
+        headers: { 'Content-Type': 'application/json', ...(sig ? { 'X-SmilePay-Signature': sig } : {}) } });
+    }
+    await new Promise((res) => setTimeout(res, 300));
+    assert.strictEqual(await statusOf(ref), 'PENDING');
+    // a forged link token can't approve it either
+    assert.strictEqual((await fetch(`${base}/sim/smilepay/pay/${ref}?t=wrong`, { method: 'POST', body: new URLSearchParams({ action: 'approve' }) })).status, 404);
+    // the scheduler's poll still expires it in time
+    await m.db.query("UPDATE transactions SET created_at = NOW() - INTERVAL '1 hour' WHERE merchant_ref = $1", [ref]);
+    await m.jobs.reconcilePendingPayments();
+    assert.strictEqual(await statusOf(ref), 'EXPIRED');
+  });
 });

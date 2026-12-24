@@ -3,9 +3,10 @@
 // text/list menu (chat/menu.js), so both ways of ordering behave the same.
 //
 //   menus      → categoriesMenu, billersMenu, productsMenu, productView
-//   check      → checkDetails: reference format, amount limits, EcoCash number,
-//                wallet cover, supplier status, then Rechargely pre-auth
-//   place      → placeOrder: save the PENDING order, send the EcoCash USSD push
+//   check      → checkDetails: reference format, amount limits, payment method
+//                and wallet number, float cover, supplier status, then pre-auth
+//   place      → placeOrder: save the PENDING order and start the payment
+//                (EcoCash Direct, or ZB Smile & Pay for every other method)
 
 const crypto = require('crypto');
 const redis = require('../../shared/redis');
@@ -18,6 +19,8 @@ const wallet = require('../wallet/wallet');
 const orders = require('../orders/orders');
 const customers = require('../customers/customers');
 const { initiatePayment } = require('../payments-ecocash/ecocash');
+const smilepay = require('../payments/smilepay');
+const payMethods = require('../payments/methods');
 const { alertOps } = require('../alerts/ops');
 
 const SUPPLIER_DOWN_KEY = 'supplier:down';
@@ -96,7 +99,9 @@ function withTimeout(promise, ms) {
  * @param {string|number} d.productId
  * @param {string} d.reference
  * @param {string|number} [d.amount] - ignored for fixed-price products
- * @param {string} d.ecocash         - EcoCash number that will pay
+ * @param {string} [d.payMethod]     - ECOCASH, ONEMONEY, INNBUCKS, OMARI, SMILECASH or CARD
+ * @param {string} [d.payer]         - wallet number, for EcoCash and OneMoney
+ * @param {string} [d.ecocash]       - older name for payer
  * @param {number} [d.preAuthTimeoutMs] - give up waiting (the worker pre-auths later)
  * @returns {Promise<{ok:false, field, error} | {ok:true, draft, summary}>}
  */
@@ -110,9 +115,16 @@ async function checkDetails(d) {
   const ref = validateReference(product, d.reference);
   if (!ref.ok) return { ok: false, field: 'reference', error: ref.error };
 
-  const payer = validateZimPhone(d.ecocash);
-  if (!payer.valid || payer.network !== 'ECONET') {
-    return { ok: false, field: 'ecocash', error: 'Enter an Econet number registered for EcoCash.' };
+  const method = payMethods.getMethod(d.payMethod || 'ECOCASH');
+  if (!method) return { ok: false, field: 'payMethod', error: 'Choose how you want to pay.' };
+  let payerNumber = null;
+  if (method.kind === 'PUSH') {
+    const payer = validateZimPhone(d.payer ?? d.ecocash);
+    if (!payer.valid || payer.network !== method.network) {
+      return { ok: false, field: 'payer',
+        error: `Enter the ${payMethods.NETWORK_TITLE[method.network]} number registered for ${method.title}.` };
+    }
+    payerNumber = payer.normalised;
   }
 
   const amount = product.fixed_price != null ? Number(product.fixed_price) : Math.round(Number(d.amount) * 100) / 100;
@@ -135,7 +147,7 @@ async function checkDetails(d) {
     customerId: customer.id, waId: d.waId, productId: product.id, productName: product.name,
     category: product.category, biller: product.biller, billReference: ref.value, referenceDisplay: ref.display,
     referenceLabel: view.label, amount, fee, totalCharge: Number((amount + fee).toFixed(2)),
-    payerNumber: payer.normalised, customerMobile: d.waId,
+    payerNumber, paymentMethod: method.id, customerMobile: d.waId,
     requestId: null, preAuthToken: null, preAuthAt: null, billerCustomerName: null,
   };
 
@@ -173,7 +185,13 @@ async function checkDetails(d) {
       amountLine: `Amount: ${usd(amount)}`,
       feeLine: `Fee: ${usd(fee)}`,
       totalLine: `Total: ${usd(draft.totalCharge)}`,
-      ecocashLine: `Pay from EcoCash ${localPhone(payer.normalised)}`,
+      payLine: payerNumber ? `Pay with ${method.title} ${localPhone(payerNumber)}` : `Pay with ${method.title}`,
+      payNote: {
+        PUSH: `After you tap Pay, approve the ${method.title} prompt on your phone.`,
+        CODE: 'After you tap Pay, we send you an InnBucks code to enter in the app.',
+        LINK: "After you tap Pay, we send you a link to pay on ZB's secure page.",
+      }[method.kind],
+      payLabel: `Pay ${usd(draft.totalCharge)} with ${method.title}`.slice(0, 35),
     },
   };
 }
@@ -181,49 +199,81 @@ async function checkDetails(d) {
 /** Text version of the summary for chat. */
 function summaryText(summary) {
   return `📋 *Check before you pay*\n\n*${summary.accountLine}*\n${summary.productLine}\n` +
-    `${summary.amountLine}\n${summary.feeLine}\n*${summary.totalLine}*\n${summary.ecocashLine}`;
+    `${summary.amountLine}\n${summary.feeLine}\n*${summary.totalLine}*\n${summary.payLine}`;
 }
 
 // ─── Place the order ─────────────────────────────────────────────────────────
 
+const TEST_NOTE = '🧪 *Test payment* — no real money moves.';
+
+/** Start the payment with the order's gateway; returns the messages for the customer. */
+async function startPayment(draft, merchantRef, method) {
+  const description = `AirBridge ${draft.productName} ${draft.referenceDisplay}`.slice(0, 100);
+  const total = usd(draft.totalCharge);
+  const expires = `⏳ Expires in ${settings.paymentTimeoutMinutes()} minutes · Ref: ${merchantRef.slice(0, 8)}`;
+
+  if (payMethods.provider() !== 'smilepay') {
+    await initiatePayment({ merchantRef, customerPhone: draft.payerNumber, amount: draft.totalCharge, description });
+    return [{ type: 'text', text: `⏳ *Approve the payment on your phone*\n\nAn EcoCash prompt for *${total}* has been sent to ` +
+      `${localPhone(draft.payerNumber)}.\n\n🔖 Ref: ${merchantRef}\n⏳ Expires in ${settings.paymentTimeoutMinutes()} minutes` }];
+  }
+
+  const p = await smilepay.startPayment({
+    orderReference: merchantRef, amount: draft.totalCharge, method: method.id, payerMobile: draft.payerNumber, description,
+  });
+  await orders.setPaymentRef(merchantRef, p && p.reference);
+  const sim = smilepay.simulated();
+  const head = sim ? `${TEST_NOTE}\n\n` : '';
+  const link = (text, button) => ({ type: 'cta_url', text, button, url: p.redirectUrl });
+
+  if (method.kind === 'PUSH') {
+    const text = `${head}⏳ *Approve the payment on your phone*\n\nA ${method.title} prompt for *${total}* has been sent to ` +
+      `${localPhone(draft.payerNumber)}. Enter your PIN to pay.\n\n${expires}`;
+    return sim ? [link(`${text}\n\nThis test sends no real prompt: tap below to see it.`, `Open ${method.title}`)]
+      : [{ type: 'text', text }];
+  }
+  if (method.kind === 'CODE') {
+    const text = `${head}🔢 *Your InnBucks payment code*\n\n*${p.paymentCode}*\n\n` +
+      `Open InnBucks, choose Pay, and enter this code to pay *${total}*.\n\n${expires}`;
+    return sim ? [link(`${text}\n\nIn this test, tap below to play the InnBucks app.`, 'Open InnBucks')]
+      : [{ type: 'text', text }];
+  }
+  return [link(`${head}💳 *Pay ${total} with ${method.title}*\n\nTap the button to finish on ZB's secure Smile & Pay page. ` +
+    `You never type card or wallet details in this chat.\n\n${expires}`, `Pay ${total}`)];
+}
+
 /**
- * Save the PENDING order and send the EcoCash USSD push.
+ * Save the PENDING order and start the payment.
  * @param {object} draft        - from checkDetails()
- * @param {string} merchantRef  - order id (EcoCash sourceReference)
- * @returns {Promise<{ok: boolean, text: string}>} message for the customer
+ * @param {string} merchantRef  - order id (the gateway's order reference)
+ * @returns {Promise<{ok: boolean, messages: object[], text: string}>} what to send the customer
  */
 async function placeOrder(draft, merchantRef) {
+  const fail = (text) => ({ ok: false, text, messages: [{ type: 'text', text }] });
   // Re-check: product, price and wallet may have changed since the summary
   const product = await catalogue.getSellable(draft.productId);
   if (!product || (product.fixed_price != null && Number(product.fixed_price) !== Number(draft.amount))) {
-    return { ok: false, text: '⚠️ That product or its price changed. Reply *hi* to start again.' };
+    return fail('⚠️ That product or its price changed. Reply *hi* to start again.');
   }
-  if (!(await wallet.canCover(draft.amount))) {
-    return { ok: false, text: `Sorry, ${product.name} is temporarily unavailable. Please try later.` };
-  }
+  if (!(await wallet.canCover(draft.amount))) return fail(`Sorry, ${product.name} is temporarily unavailable. Please try later.`);
+  const method = payMethods.getMethod(draft.paymentMethod || 'ECOCASH');
+  if (!method) return fail("That way to pay isn't available right now. Reply *hi* to choose another.");
 
-  await orders.create({ ...draft, merchantRef });
+  await orders.create({ ...draft, merchantRef, paymentMethod: method.id, paymentProvider: payMethods.provider() });
   try {
-    await initiatePayment({
-      merchantRef, customerPhone: draft.payerNumber, amount: draft.totalCharge,
-      description: `AirBridge ${draft.productName} ${draft.referenceDisplay}`.slice(0, 100),
-    });
+    const messages = await startPayment(draft, merchantRef, method);
+    return { ok: true, messages, text: messages.map((m) => m.text).join('\n\n') };
   } catch (err) {
-    console.error(`[Order] EcoCash push failed for ${merchantRef}: ${err.message}`);
+    console.error(`[Order] Payment start failed for ${merchantRef}: ${err.message}`);
     await orders.transition(merchantRef, orders.STATUS.PENDING, orders.STATUS.FAILED, {
-      by: 'ordering', meta: { error: 'EcoCash initiation failed' },
+      by: 'ordering', meta: { error: `${method.title} payment could not be started` },
     });
-    return { ok: false, text: '❌ We couldn\'t start the EcoCash payment. You have not been charged. Reply *hi* to try again.' };
+    return fail(`❌ We couldn't start the ${method.title} payment. You have not been charged. Reply *hi* to try again.`);
   }
-
-  return {
-    ok: true,
-    text: `⏳ *Approve the payment on your phone*\n\nAn EcoCash prompt for *${usd(draft.totalCharge)}* has been sent to ` +
-      `${localPhone(draft.payerNumber)}.\n\n🔖 Ref: ${merchantRef}\n⏳ Expires in ${settings.paymentTimeoutMinutes()} minutes`,
-  };
 }
 
 module.exports = {
+  paymentMethods: payMethods.enabledMethods,
   categoriesMenu, billersMenu, productsMenu, productView, checkDetails, summaryText, placeOrder,
   localPhone, usd, SUPPLIER_DOWN_KEY,
 };

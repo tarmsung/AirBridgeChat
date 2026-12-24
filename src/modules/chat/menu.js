@@ -2,8 +2,9 @@
 // Text/list-message ordering menu: the fallback when the WhatsApp Flow isn't
 // available (older phones, Flow throttled, or the customer prefers typing).
 //
-//   CATEGORY → BILLER → PRODUCT → REFERENCE → AMOUNT → ECOCASH → CONFIRM → AWAITING_PAYMENT
-//   (BILLER is skipped when there's one; AMOUNT when the price is fixed)
+//   CATEGORY → BILLER → PRODUCT → REFERENCE → AMOUNT → PAYMETHOD → PAYER → CONFIRM → AWAITING_PAYMENT
+//   (BILLER is skipped when there's one; AMOUNT when the price is fixed;
+//    PAYMETHOD when only one way to pay is on; PAYER unless EcoCash/OneMoney)
 //
 // Every handler returns { messages, session } — session null means "end".
 
@@ -12,6 +13,7 @@ const ordering = require('./ordering');
 const customers = require('../customers/customers');
 const { validateZimPhone } = require('../../shared/phone');
 const { validateReference } = require('../catalogue/references');
+const payMethods = require('../payments/methods');
 
 const PAGE = 9; // 9 rows + "More…" fits WhatsApp's 10-row list limit
 const MAX_INVALID = 3;
@@ -42,7 +44,7 @@ async function start(phone, notice) {
   if (cats.length === 0) {
     return { messages: [text('Sorry, AirBridge has nothing on sale right now. Please try again later.')], session: null };
   }
-  const intro = `${notice ? `${notice}\n\n` : ''}👋 *AirBridge* — pay with EcoCash.\n\nWhat would you like to buy?`;
+  const intro = `${notice ? `${notice}\n\n` : ''}👋 *AirBridge* — ZESA, bills, airtime and data.\n\nWhat would you like to buy?`;
   return { messages: [listPage(intro, 'Services', cats)], session: { step: 'CATEGORY', page: 0, invalid: 0 } };
 }
 
@@ -90,14 +92,35 @@ function askAmount(s, view, error) {
   return { messages: [text(`${error ? `❌ ${error}\n\n` : ''}How much? (${view.priceText})`)], session: s };
 }
 
+/** After the details: choose how to pay (skipped when there's only one way). */
+function nextAfterDetails(s) {
+  if (!s.payMethod) {
+    const methods = ordering.paymentMethods();
+    if (methods.length > 1) return askPayMethod(s);
+    s.payMethod = methods[0].id;
+  }
+  const method = payMethods.getMethod(s.payMethod);
+  if (method && method.kind === 'PUSH' && !s.ecocash) return askEcocash(s);
+  return check(s);
+}
+
+function askPayMethod(s, error) {
+  s.step = 'PAYMETHOD'; s.page = 0;
+  const items = ordering.paymentMethods().map((m) => ({ id: `METHOD:${m.id}`, title: m.title,
+    description: { PUSH: 'Approve with your PIN', CODE: 'Pay with a code in the app', LINK: "Pay on ZB's secure page" }[m.kind] }));
+  return { messages: [listPage(`${error ? `❌ ${error}\n\n` : ''}How do you want to pay?`, 'Ways to pay', items)], session: s };
+}
+
 async function askEcocash(s, error) {
   s.step = 'ECOCASH';
+  const method = payMethods.getMethod(s.payMethod || 'ECOCASH');
   const options = [];
   const last = await customers.lastPayer(s.customerId);
-  if (last) options.push(last);
+  const lastOk = last && validateZimPhone(last).network === method.network;
+  if (lastOk) options.push(last);
   const own = validateZimPhone(s.phone);
-  if (own.valid && own.network === 'ECONET' && !options.includes(own.normalised)) options.push(own.normalised);
-  const prompt = `${error ? `❌ ${error}\n\n` : ''}Which *EcoCash number* will pay?`;
+  if (own.valid && own.network === method.network && !options.includes(own.normalised)) options.push(own.normalised);
+  const prompt = `${error ? `❌ ${error}\n\n` : ''}Which *${method.title} number* will pay?`;
   if (options.length) {
     return { messages: [{ type: 'buttons', text: `${prompt} Tap one or type another.`,
       buttons: options.slice(0, 3).map((n) => ({ id: `PAY:${n}`, title: ordering.localPhone(n) })) }], session: s };
@@ -107,18 +130,20 @@ async function askEcocash(s, error) {
 
 async function check(s) {
   const r = await ordering.checkDetails({
-    waId: s.phone, productId: s.productId, reference: s.reference, amount: s.amount, ecocash: s.ecocash,
+    waId: s.phone, productId: s.productId, reference: s.reference, amount: s.amount,
+    payMethod: s.payMethod, payer: s.ecocash,
   });
   if (!r.ok) {
     const view = await ordering.productView(s.productId, s.isNew);
     if (r.field === 'reference') return askReference(s, view, r.error);
     if (r.field === 'amount') return askAmount(s, view, r.error);
-    if (r.field === 'ecocash') return askEcocash(s, r.error);
+    if (r.field === 'payer') { s.ecocash = null; return askEcocash(s, r.error); }
+    if (r.field === 'payMethod') { s.payMethod = null; return askPayMethod(s, r.error); }
     return start(s.phone, `❌ ${r.error}`);
   }
   s.step = 'CONFIRM'; s.draft = r.draft;
   return { messages: [{ type: 'buttons', text: ordering.summaryText(r.summary), buttons: [
-    { id: 'PAY', title: 'Pay with EcoCash' }, { id: 'CANCEL', title: 'Cancel' },
+    { id: 'PAY', title: `Pay ${ordering.usd(r.draft.totalCharge)}` }, { id: 'CANCEL', title: 'Cancel' },
   ] }], session: s };
 }
 
@@ -174,14 +199,21 @@ Please send the ${view.label} again.`);
         return r;
       }
       s.reference = candidate;
-      if (s.amount != null || !s.needsAmount) return s.ecocash ? check(s) : askEcocash(s);
+      if (s.amount != null || !s.needsAmount) return nextAfterDetails(s);
       return askAmount(s, view);
     }
     case 'AMOUNT': {
       const n = Number(t.replace(/^\$/, ''));
       if (!Number.isFinite(n) || n <= 0) return invalid('Please send the amount as a number, e.g. 5 or 2.50');
       s.amount = n;
-      return s.ecocash ? check(s) : askEcocash(s);
+      return nextAfterDetails(s);
+    }
+    case 'PAYMETHOD': {
+      const items = ordering.paymentMethods().map((m) => ({ id: `METHOD:${m.id}`, title: m.title }));
+      const m = pickItem(items, t, 0);
+      if (!m) return invalid('Please choose how you want to pay from the list.');
+      s.payMethod = m.id.slice(7); s.ecocash = null;
+      return nextAfterDetails(s);
     }
     case 'ECOCASH': {
       s.ecocash = t.startsWith('PAY:') ? t.slice(4) : t;
@@ -191,7 +223,7 @@ Please send the ${view.label} again.`);
       const yes = ['PAY', '1', 'yes', 'pay'].includes(t) || t.toLowerCase() === 'yes';
       const no = ['CANCEL', '0', 'no'].includes(t) || t.toLowerCase() === 'no';
       if (no) return { messages: [text('🚫 Order cancelled. Reply *hi* to start again.')], session: null };
-      if (!yes) return invalid('Tap *Pay with EcoCash* to pay, or *Cancel*.');
+      if (!yes) return invalid('Tap *Pay* to pay, or *Cancel*.');
       const merchantRef = crypto.randomUUID();
       const placed = await ordering.placeOrder(s.draft, merchantRef);
       if (!placed.ok) return { messages: [text(placed.text)], session: null };

@@ -4,6 +4,8 @@
 //   GET/POST /webhook/whatsapp  WhatsApp Cloud API webhook (messages in, Flow completions)
 //   POST     /whatsapp/flows    WhatsApp Flow data endpoint (encrypted)
 //   POST     /webhook/ecocash   EcoCash payment callbacks
+//   POST     /webhook/smilepay  ZB Smile & Pay payment notices
+//   *        /sim/smilepay/*    Smile & Pay simulator (only when SMILEPAY_MODE=simulate)
 //   *        /admin/*           Admin API (X-Admin-Key)
 //   GET      /health            Liveness
 //
@@ -22,6 +24,7 @@ const { createWhatsappRouter } = require('../modules/messaging/routes');
 const { routeMessage }         = require('../modules/chat/router');
 const flowEndpoint             = require('../modules/flows/endpoint');
 const paymentRoutes            = require('../modules/payments-ecocash/routes');
+const smilepayCallback         = require('../modules/payments/callback');
 const adminRoutes              = require('../modules/admin/routes');
 
 const app = express();
@@ -35,6 +38,11 @@ app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { req.rawBody =
 app.use('/webhook/whatsapp', createWhatsappRouter(routeMessage));
 app.use('/whatsapp/flows',   flowEndpoint);
 app.use('/webhook/ecocash',  paymentRoutes);
+app.use('/webhook/smilepay', smilepayCallback.router);
+if ((process.env.SMILEPAY_MODE || '').toLowerCase() === 'simulate') {
+  app.use('/sim/smilepay', require('../modules/payments/simulator').createSimulatorRouter());
+  console.info('[AirBridge:api] Smile & Pay SIMULATOR on /sim/smilepay — no real payments');
+}
 app.use('/admin', cors(), express.urlencoded({ extended: true }), adminRoutes);
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'airbridge-api', ts: new Date().toISOString() }));
