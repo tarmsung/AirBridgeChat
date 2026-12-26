@@ -47,6 +47,14 @@ async function lastPayer(customerId) {
   return rows[0]?.payer_number || null;
 }
 
+/** How this customer last actually paid: { method, payer }, or null. */
+async function lastPayment(customerId) {
+  const { rows } = await db.query(
+    `SELECT payment_method AS method, payer_number AS payer FROM transactions
+     WHERE customer_id = $1 AND paid_at IS NOT NULL ORDER BY paid_at DESC LIMIT 1`, [customerId]);
+  return rows[0] || null;
+}
+
 /** Latest electricity order with a token, for the "token" command. */
 async function lastToken(customerId) {
   const { rows } = await db.query(
@@ -56,4 +64,4 @@ async function lastToken(customerId) {
   return rows[0] || null;
 }
 
-module.exports = { upsert, isNew, savedReferences, saveReference, lastPayer, lastToken };
+module.exports = { upsert, isNew, savedReferences, saveReference, lastPayer, lastPayment, lastToken };

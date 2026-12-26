@@ -399,6 +399,42 @@ test('smilepay: six ways to pay are offered; OneMoney needs a NetOne number', as
   assert.strictEqual(m.ordering.paymentMethods().length, 1, 'back to EcoCash only');
 });
 
+test('Flow: nothing pre-selected for a new customer; the method last paid with after that', async () => {
+  await withSmilepay(async () => {
+    const screens = require('../../src/modules/flows/screens');
+    const from = newCustomer();
+    const details = async (data) => {
+      const token = crypto.randomUUID();
+      await screens.openSession(token, from);
+      const ask = (screen, d) => screens.handle({ action: 'data_exchange', screen, data: d, flow_token: token });
+      await ask('SERVICE', { action_type: 'category_selected', category: 'AIRTIME' });
+      const shown = await ask('PRODUCT', { action_type: 'product_selected', biller: 'ECONET', product: '9' });
+      return data ? ask('DETAILS', { action_type: 'details_entered', reference: '0771230020', amount: '2', payer: from, ...data }) : shown;
+    };
+    assert.strictEqual((await details()).data.pay_method_init, '');
+    const blank = await details({ pay_method: '' });
+    assert.strictEqual(blank.screen, 'DETAILS', 'a blank choice never becomes EcoCash');
+    assert.match(blank.data.error_message, /how you want to pay/);
+
+    const order = async (payMethod, payer) => {
+      const r = await m.ordering.checkDetails({ waId: from, productId: 9, reference: from, amount: 1, payMethod, payer });
+      const ref = crypto.randomUUID();
+      assert.ok((await m.ordering.placeOrder(r.draft, ref)).ok);
+      return ref;
+    };
+    await order('CARD'); // started but never paid: doesn't count
+    assert.strictEqual((await details()).data.pay_method_init, '');
+    await m.orders.transition(await order('ONEMONEY', '0712345678'), 'PENDING', 'PAID', { by: 'test' });
+    const back = await details();
+    assert.strictEqual(back.data.pay_method_init, 'ONEMONEY');
+    assert.strictEqual(back.data.payer_init, '0712345678');
+    await m.orders.transition(await order('INNBUCKS'), 'PENDING', 'PAID', { by: 'test' });
+    const inn = await details();
+    assert.strictEqual(inn.data.pay_method_init, 'INNBUCKS');
+    assert.strictEqual(inn.data.payer_init, `0${from.slice(3)}`);
+  });
+});
+
 test('smilepay: InnBucks code → paid on the simulator → notice → delivered', async () => {
   await withSmilepay(async (base) => {
     const from = newCustomer();
