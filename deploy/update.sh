@@ -2,6 +2,7 @@
 # Update AirBridge on the server from GitHub and restart it.
 # Run on the server:  /opt/airbridge/deploy/update.sh
 set -euo pipefail
+umask 022   # the containers run as another user and must be able to read the code
 cd "$(dirname "$0")/.."
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
 git fetch --quiet origin "$BRANCH"
