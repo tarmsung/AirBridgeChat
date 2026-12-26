@@ -149,6 +149,11 @@ test('catalogue: grouped and named for customers; unsupported products hidden; i
   assert.strictEqual((await m.ordering.categoriesMenu()).length, 6);
 });
 
+test('airtime starts at 20c', async () => {
+  assert.strictEqual((await check('econet.airtime', '0771231234', 0.19)).field, 'amount');
+  assert.ok((await check('econet.airtime', '0771231234', 0.2)).ok);
+});
+
 test('wallet follows the real Xash balance', async () => {
   assert.strictEqual(Number((await m.wallet.getAccount()).balance), 1000);
   xash.st.balance = '980.25'; await m.jobs.checkWallet();

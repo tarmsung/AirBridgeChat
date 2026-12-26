@@ -212,8 +212,8 @@ function amountLimits(product, isNewCustomer) {
     settings.maxOrderAmount(), isNewCustomer ? settings.newCustomerMaxAmount() : null,
   ].filter((v) => v != null).map(Number);
   return {
-    // Rechargely sends minimums like 0 or 0.01: never go below our own floor
-    min: Math.max(Number(product.min_amount || 0), /AIRTIME/.test(product.category) ? 0.5 : 1),
+    // Our own floor: tiny airtime sales earn nothing, and Rechargely sends minimums like 0 or 0.01
+    min: Math.max(Number(product.min_amount || 0), /AIRTIME/.test(product.category) ? 0.2 : 1),
     max: Math.min(...caps),
   };
 }
