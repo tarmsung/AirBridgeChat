@@ -29,6 +29,7 @@ const OUTCOME = {
   INVALID: 'INVALID',         // pre-auth rejected (bad number/amount) — definite
   UNAVAILABLE: 'UNAVAILABLE', // pre-auth couldn't run (biller/network down, timeout) — retry later
   DECLINED: 'DECLINED',       // auth definitely not fulfilled (declined/refunded to wallet)
+  BUSY: 'BUSY',               // auth refused for selling too fast (Xash): not sold, send again later
   UNKNOWN: 'UNKNOWN',         // auth outcome unclear — never retry, needs review
 };
 

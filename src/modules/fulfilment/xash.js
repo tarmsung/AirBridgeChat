@@ -160,6 +160,9 @@ async function auth(req) {
   }
   const info = base(res);
   if (res.data?.data?.status) return fromSale('AUTH', request, res.data.data, info);
+  if (res.status === 429 && ['VELOCITY_LIMITED', 'RATE_LIMITED'].includes(info.responseCode)) {
+    return { step: 'AUTH', request, ...info, outcome: OUTCOME.BUSY, retryAfterMs: (Number(res.headers?.['retry-after']) || 10) * 1000 };
+  }
   const refused = res.status >= 400 && res.status < 500 && info.responseCode && !UNSETTLED.has(info.responseCode);
   return { step: 'AUTH', request, ...info, outcome: refused ? OUTCOME.DECLINED : OUTCOME.PROCESSING };
 }

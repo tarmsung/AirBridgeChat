@@ -93,6 +93,7 @@ function startXash() {
         if (!q) return fail(422, 'VALIDATION_FAILED');
         if (st.expired.has(body.quote_id)) return fail(409, 'QUOTE_EXPIRED');
         const end = q.to.slice(-4);
+        if (st.busy > 0) { st.busy--; res.setHeader('Retry-After', '1'); return fail(429, 'VELOCITY_LIMITED'); }
         if (end === '0402') return fail(402, 'INSUFFICIENT_BALANCE');
         if (end === '0008' && !q.dropped) { q.dropped = true; return req.socket.destroy(); }           // never arrived
         const status = end === '0009' ? 'pending' : end === '0005' ? 'failed' : 'completed';
@@ -124,7 +125,7 @@ before(async () => {
     NODE_ENV: 'test', DATABASE_URL: testUrl.toString(), REDIS_URL: process.env.TEST_REDIS_URL_XASH || 'redis://localhost:6380/14',
     WHATSAPP_PHONE_NUMBER_ID: 'PNID', WHATSAPP_ACCESS_TOKEN: 'wa', WHATSAPP_APP_SECRET: 'app-secret', WHATSAPP_VERIFY_TOKEN: 'v',
     WHATSAPP_GRAPH_URL: `${fakes.base}/graph`, SUPPLIER: 'xash', XASH_API_KEY: 'xash_test_x', XASH_BASE_URL: xash.base,
-    XASH_WEBHOOK_SECRET: 'whsec_x', ECOCASH_BASE_URL: `${fakes.base}/eco`, ECOCASH_API_KEY: 'eco', ECOCASH_CALLBACK_URL: 'http://x',
+    XASH_WEBHOOK_SECRET: 'whsec_x', XASH_SALES_PER_MINUTE: '1000', ECOCASH_BASE_URL: `${fakes.base}/eco`, ECOCASH_API_KEY: 'eco', ECOCASH_CALLBACK_URL: 'http://x',
     ECOCASH_WEBHOOK_SECRET: 'whs', ADMIN_API_KEY: 'k', OPS_WHATSAPP_NUMBER: '263770000001', OPS_EMAIL: '', SMTP_HOST: '',
     WA_ORDER_FLOW_ID: '', SMILEPAY_MODE: '', PAYMENT_PROVIDER: 'ecocash', RECHARGELY_TIMEOUT_MS: '1500',
   });
@@ -487,6 +488,44 @@ test('xash pay: failed sale after payment → refund due, and ops is told Xash c
   assert.strictEqual(await statusOf(ref), 'REFUND_DUE');
   assert.match(last(from), /O'mari 0712345678/); assert.match(last('263770000001'), /Xash has no refunds/);
 }));
+
+test('pacing: a sale over the limit waits, is told once, and is sold once when its turn comes', async () => {
+  const pacing = require('../../src/modules/fulfilment/pacing');
+  await m.redis.del(pacing.KEY); process.env.XASH_SALES_PER_MINUTE = '2';
+  try {
+    const all = []; for (let i = 0; i < 3; i++) all.push(await buy('econet.airtime', '0771231234', 1));
+    await all[0].go(); await all[1].go();
+    const posts = xash.st.posts;
+    await assert.rejects(all[2].go(), (e) => e instanceof pacing.NotYet && e.ms > 50_000 && e.ms <= 62_000);
+    await assert.rejects(all[2].go(), pacing.NotYet);
+    assert.strictEqual(xash.st.posts, posts, 'Xash was not asked');
+    assert.strictEqual(await statusOf(all[2].ref), 'PAID');
+    assert.strictEqual(fakes.state.sent.filter((s) => s.to === all[2].from && /very busy/.test(textOf(s))).length, 1);
+    await m.redis.zadd(pacing.KEY, Date.now() - 63_000, all[0].ref);                                // a minute later
+    await m.db.query("UPDATE transactions SET pre_auth_at = NOW() - INTERVAL '10 minutes' WHERE merchant_ref = $1", [all[2].ref]);
+    const quotes = xash.st.quotes.size;
+    await all[2].go();
+    assert.strictEqual(await statusOf(all[2].ref), 'DISPATCHED');
+    assert.strictEqual(xash.st.quotes.size, quotes + 1, 'the old price had expired: a new one was asked for');
+  } finally { process.env.XASH_SALES_PER_MINUTE = '1000'; }
+});
+
+test('pacing: a rush through the real queue is all delivered, even when Xash says "too fast"', async () => {
+  const worker = m.worker.startWorker();
+  try {
+    const orders = []; for (let i = 0; i < 12; i++) orders.push(await buy('econet.airtime', '0771231234', 1));
+    xash.st.busy = 9; // more refusals than a job has attempts, spread over the rush
+    const { balance } = await m.wallet.getAccount(); assert.ok(Number(balance) > 0);
+    const end = Date.now() + 40_000; let states;
+    do { await new Promise((r) => setTimeout(r, 200)); states = await Promise.all(orders.map((o) => statusOf(o.ref))); }
+    while (states.some((s) => s !== 'DISPATCHED') && Date.now() < end);
+    assert.deepStrictEqual([...new Set(states)], ['DISPATCHED']);
+    for (const o of orders) {
+      const { rows } = await m.db.query("SELECT COUNT(*)::int n FROM wallet_ledger WHERE reference = $1", [`debit:${o.ref}`]);
+      assert.strictEqual(rows[0].n, 1);
+    }
+  } finally { xash.st.busy = 0; await worker.close(); }
+});
 
 test('daily summary: profit is what customers paid minus what Xash charged, delivered orders only', async () => {
   const profit = require('../../src/modules/orders/profit');

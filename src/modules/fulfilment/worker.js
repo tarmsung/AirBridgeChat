@@ -13,12 +13,16 @@
 //  3. Auth is sent once. Its result maps to exactly one status:
 //       OK → DISPATCHED   PROCESSING → PROCESSING
 //       DECLINED → REFUND_DUE   UNKNOWN → NEEDS_REVIEW
-//     After FULFILLING this job never throws.
+//     After FULFILLING this job never throws, with one exception: BUSY (sold too
+//     fast, so certainly not sold) puts the order back to PAID to wait its turn.
+//  4. Xash sales are paced (pacing.js): an order without a place waits in the
+//     queue, and gets a fresh price if its old one has expired.
 
 const crypto = require('crypto');
 const { Worker } = require('bullmq');
 const redis      = require('../../shared/redis');
-const { QUEUE_NAME } = require('./queue');
+const { QUEUE_NAME, getQueue } = require('./queue');
+const pacing     = require('./pacing');
 const suppliers  = require('./supplier');
 const orders     = require('../orders/orders');
 const wallet     = require('../wallet/wallet');
@@ -106,7 +110,17 @@ async function applyAuthResult(order, r, from = STATUS.FULFILLING) {
   }
 }
 
-/** BullMQ processor. */
+/** The order has to wait its turn. Tell the customer, once. */
+async function waitTurn(order, ms) {
+  console.info(`[Worker] ${order.merchant_ref} waits ${Math.ceil(ms / 1000)}s for the sales limit`);
+  if (await redis.set(`pacing:told:${order.merchant_ref}`, '1', 'EX', 3600, 'NX')) {
+    await sendText(order.whatsapp_number,
+      "⏳ We're very busy right now. Your payment is safe and your order is in the queue. We'll message you as soon as it's done.");
+  }
+  throw new pacing.NotYet(ms);
+}
+
+/** One order. Throws NotYet when it must wait its turn. */
 async function processJob(job) {
   const ref = job.data.merchantRef;
   let order = await orders.getByRef(ref);
@@ -125,6 +139,12 @@ async function processJob(job) {
   }
 
   const supplier = suppliers.get(order.supplier);
+  const paced = supplier.name === 'xash';
+  if (paced) {
+    const wait = await pacing.take(ref);
+    if (wait > 0) await waitTurn(order, wait);
+  }
+  const giveUpPlace = () => (paced ? pacing.release(ref).catch(() => {}) : null);
 
   // 2. Fresh pre-auth if we have none or it may have expired
   let requestId = order.rechargely_request_id;
@@ -137,6 +157,7 @@ async function processJob(job) {
       billReference: order.bill_reference, customerMobile: order.customer_mobile || order.whatsapp_number,
     });
     await orders.recordAttempt(order.id, r);
+    if (r.outcome !== OUTCOME.OK) await giveUpPlace();
     if (r.outcome === OUTCOME.INVALID) {
       await toRefundDue(order, `Pre-auth rejected: code ${r.responseCode} ${r.message || ''}`.trim(), 'worker');
       return { refundDue: true };
@@ -145,11 +166,11 @@ async function processJob(job) {
     preAuthToken = r.preAuthToken;
   }
 
-  // 3. FULFILLING before auth — from here on we never throw
+  // 3. FULFILLING before auth — from here on we never throw (except BUSY, see above)
   const fulfilling = await orders.transition(ref, STATUS.PAID, STATUS.FULFILLING, {
     set: { rechargely_request_id: requestId, pre_auth_token: preAuthToken }, by: 'worker',
   });
-  if (!fulfilling) return { skipped: 'raced' };
+  if (!fulfilling) { await giveUpPlace(); return { skipped: 'raced' }; }
 
   try {
     await wallet.debitForOrder(fulfilling);
@@ -161,6 +182,13 @@ async function processJob(job) {
   const r = await supplier.auth({ requestId, preAuthToken, merchantRef: ref });
   await orders.recordAttempt(fulfilling.id, r).catch((e) => console.error(`[Worker] recordAttempt: ${e.message}`));
   console.info(`[Worker] ${ref} auth → ${r.outcome} (HTTP ${r.httpStatus ?? '-'} code ${r.responseCode ?? '-'})`);
+  if (r.outcome === OUTCOME.BUSY) {
+    const back = await orders.transition(ref, STATUS.FULFILLING, STATUS.PAID, {
+      set: { pre_auth_token: null, paid_at: order.paid_at }, by: 'worker', meta: { responseCode: r.responseCode },
+    });
+    if (!back) return { skipped: 'raced' };
+    await waitTurn(back, r.retryAfterMs);
+  }
   await applyAuthResult(fulfilling, r);
   return { outcome: r.outcome };
 }
@@ -213,7 +241,17 @@ async function onFailed(job, err) {
 }
 
 function startWorker() {
-  const worker = new Worker(QUEUE_NAME, processJob, { connection: redis, concurrency: 5 });
+  const worker = new Worker(QUEUE_NAME, async (job) => {
+    try {
+      return await processJob(job);
+    } catch (err) {
+      if (!(err instanceof pacing.NotYet)) throw err;
+      // Pause the queue until a place is free. The job goes back in line and
+      // keeps its attempts.
+      await getQueue().rateLimit(Math.ceil(err.ms));
+      throw Worker.RateLimitError();
+    }
+  }, { connection: redis, concurrency: 5, limiter: { max: 100, duration: 1000 } }); // rateLimit() needs a limiter set
   worker.on('failed', (job, err) => {
     onFailed(job, err).catch((e) => console.error('[Worker] failed-handler error:', e.message));
   });
