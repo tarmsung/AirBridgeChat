@@ -3,7 +3,7 @@
 //
 //  Dashboard   GET  /admin/dashboard
 //  Orders      GET  /admin/orders?status=A,B&limit&offset
-//              GET  /admin/orders/:ref            (with every Rechargely attempt)
+//              GET  /admin/orders/:ref            (with every supplier attempt)
 //  Review      GET  /admin/review                 (NEEDS_REVIEW, PROCESSING, FULFILLING)
 //              POST /admin/orders/:ref/resolve    { outcome: DISPATCHED|REFUND_DUE, note, fulfilmentRef?, token? }
 //  Refunds     GET  /admin/refunds
@@ -25,7 +25,7 @@ const wallet  = require('../wallet/wallet');
 const catalogue = require('../catalogue/catalogue');
 const refunds = require('../refunds/refunds');
 const { resolveReview } = require('../fulfilment/review');
-const rechargely = require('../fulfilment/rechargely');
+const suppliers = require('../fulfilment/supplier');
 
 const router = express.Router();
 
@@ -57,7 +57,8 @@ router.get('/dashboard', wrap(async (_req, res) => {
     wallet: account && { balance: Number(account.balance), zone: wallet.getZone(account), lowWaterMark: Number(account.low_water_mark) },
     byStatus: Object.fromEntries(stats.rows.map((r) => [r.status, r.n])),
     last24h: { orders: last24.rows[0].orders, soldUsd: Number(last24.rows[0].sold) },
-    rechargelyMode: rechargely.isTestKey() ? 'test' : 'live',
+    supplier: suppliers.active().title,
+    supplierMode: suppliers.active().isTestKey() ? 'test' : 'live',
   });
 }));
 
@@ -72,7 +73,7 @@ router.get('/orders/:ref', wrap(async (req, res) => {
   const order = await orders.getByRef(req.params.ref);
   if (!order) return res.status(404).json({ error: 'Not found' });
   delete order.pre_auth_token;
-  res.json({ order, rechargelyAttempts: await orders.attemptsFor(req.params.ref) });
+  res.json({ order, supplierAttempts: await orders.attemptsFor(req.params.ref) });
 }));
 
 router.get('/review', wrap(async (_req, res) => {
@@ -82,7 +83,7 @@ router.get('/review', wrap(async (_req, res) => {
 router.post('/orders/:ref/resolve', wrap(async (req, res) => {
   const { outcome, note, fulfilmentRef, token } = req.body || {};
   if (!['DISPATCHED', 'REFUND_DUE'].includes(outcome)) throw bad('outcome must be DISPATCHED or REFUND_DUE');
-  if (!note) throw bad('note is required (what you checked in the Rechargely report)');
+  if (!note) throw bad('note is required (what you checked with the supplier)');
   const order = await resolveReview(req.params.ref, { outcome, note, fulfilmentRef, token });
   if (!order) return res.status(409).json({ error: 'Order is not waiting for review' });
   res.json({ status: order.status });
@@ -145,7 +146,7 @@ router.get('/catalogue', wrap(async (req, res) => {
 }));
 
 router.post('/catalogue/sync', wrap(async (_req, res) => {
-  res.json(await catalogue.sync(rechargely.getProducts));
+  res.json(await catalogue.sync(suppliers.active().getProducts, suppliers.active().name));
 }));
 
 function patch(table, keyCol, allowed) {

@@ -1,8 +1,9 @@
 // src/modules/fulfilment/worker.js
-// Fulfils PAID orders through Rechargely. Runs in the worker process only
+// Fulfils PAID orders through the order's supplier. Runs in the worker process only
 // (app/worker.js → startWorker()).
 //
-// Rules (Rechargely has no status lookup and no webhooks):
+// Rules (Rechargely has no status lookup and no webhooks; for Xash, which has
+// both, settleOrder() finishes anything that wasn't final at first):
 //  1. Before auth, anything may be retried: wallet check, pre-auth.
 //     Problems here throw, and BullMQ retries with backoff. If retries run
 //     out while the order is still PAID, it becomes REFUND_DUE.
@@ -17,9 +18,8 @@
 const crypto = require('crypto');
 const { Worker } = require('bullmq');
 const redis      = require('../../shared/redis');
-const { settings } = require('../../shared/config');
 const { QUEUE_NAME } = require('./queue');
-const rechargely = require('./rechargely');
+const suppliers  = require('./supplier');
 const orders     = require('../orders/orders');
 const wallet     = require('../wallet/wallet');
 const receipts   = require('../receipts/receipts');
@@ -29,14 +29,14 @@ const { alertOps }  = require('../alerts/ops');
 const { destroySession } = require('../chat/session');
 
 const { STATUS } = orders;
-const { OUTCOME } = rechargely;
+const { OUTCOME } = suppliers;
 
 class RetryLater extends Error {}
 
 const describe = (order) => `${order.merchant_ref} · ${order.category} ${order.product_name} · ${order.bill_reference} · $${Number(order.amount).toFixed(2)}`;
 
-async function toRefundDue(order, reason, by) {
-  const moved = await orders.transition(order.merchant_ref, [STATUS.PAID, STATUS.FULFILLING], STATUS.REFUND_DUE, {
+async function toRefundDue(order, reason, by, from = [STATUS.PAID, STATUS.FULFILLING]) {
+  const moved = await orders.transition(order.merchant_ref, from, STATUS.REFUND_DUE, {
     set: { review_note: reason }, by, meta: { reason },
   });
   if (!moved) return;
@@ -48,12 +48,13 @@ async function toRefundDue(order, reason, by) {
 }
 
 /** Map one auth result onto the order. Never throws. */
-async function applyAuthResult(order, r) {
+async function applyAuthResult(order, r, from = STATUS.FULFILLING) {
   const ref = order.merchant_ref;
+  const supplier = suppliers.get(order.supplier);
   try {
     if (r.outcome === OUTCOME.OK) {
       const receipt = { reference: r.reference || null, receiptNumber: r.receiptNumber || null, token: r.token || null, units: r.units || null };
-      const done = await orders.transition(ref, STATUS.FULFILLING, STATUS.DISPATCHED, {
+      const done = await orders.transition(ref, from, STATUS.DISPATCHED, {
         set: { fulfilment_ref: receipt.reference, receipt: JSON.stringify(receipt) }, by: 'worker',
         meta: { responseCode: r.responseCode },
       });
@@ -68,19 +69,23 @@ async function applyAuthResult(order, r) {
     }
 
     if (r.outcome === OUTCOME.PROCESSING) {
+      if (order.status === STATUS.PROCESSING) { // still waiting; keep the sale's id if we just learnt it
+        if (r.reference && !order.fulfilment_ref) await orders.setFulfilmentRef(ref, r.reference);
+        return;
+      }
       const p = await orders.transition(ref, STATUS.FULFILLING, STATUS.PROCESSING, {
-        set: { fulfilment_ref: r.reference || null, review_note: 'Rechargely is processing (202 / 68)' },
+        set: { fulfilment_ref: r.reference || null, review_note: `${supplier.title} is processing` },
         by: 'worker', meta: { responseCode: r.responseCode, httpStatus: r.httpStatus },
       });
       if (!p) return;
       await sendText(p.whatsapp_number, receipts.inProgress(p));
-      await alertOps({ subject: `Processing ${ref}`,
+      if (!supplier.check) await alertOps({ subject: `Processing ${ref}`,
         message: `⏳ Rechargely PROCESSING — check the Transactions report later\n${describe(p)}` });
       return;
     }
 
     if (r.outcome === OUTCOME.DECLINED) {
-      await toRefundDue(order, `Auth declined: HTTP ${r.httpStatus} code ${r.responseCode} ${r.message || ''}`.trim(), 'worker');
+      await toRefundDue(order, `Auth declined: HTTP ${r.httpStatus} code ${r.responseCode} ${r.message || ''}`.trim(), 'worker', [].concat(from));
       return;
     }
 
@@ -118,13 +123,15 @@ async function processJob(job) {
     throw new RetryLater(`Wallet cannot cover ${order.amount} for ${ref}`);
   }
 
+  const supplier = suppliers.get(order.supplier);
+
   // 2. Fresh pre-auth if we have none or it may have expired
   let requestId = order.rechargely_request_id;
   let preAuthToken = order.pre_auth_token;
   const ageSeconds = order.pre_auth_at ? (Date.now() - new Date(order.pre_auth_at).getTime()) / 1000 : Infinity;
-  if (!preAuthToken || !requestId || ageSeconds > settings.preAuthTtlSeconds()) {
+  if (!preAuthToken || !requestId || ageSeconds > supplier.preAuthTtlSeconds()) {
     requestId = crypto.randomUUID();
-    const r = await rechargely.preAuth({
+    const r = await supplier.preAuth({
       requestId, productId: order.product_id, amount: order.amount,
       billReference: order.bill_reference, customerMobile: order.customer_mobile || order.whatsapp_number,
     });
@@ -150,11 +157,48 @@ async function processJob(job) {
   }
 
   // 4. Auth, once
-  const r = await rechargely.auth({ requestId, preAuthToken });
+  const r = await supplier.auth({ requestId, preAuthToken, merchantRef: ref });
   await orders.recordAttempt(fulfilling.id, r).catch((e) => console.error(`[Worker] recordAttempt: ${e.message}`));
   console.info(`[Worker] ${ref} auth → ${r.outcome} (HTTP ${r.httpStatus ?? '-'} code ${r.responseCode ?? '-'})`);
   await applyAuthResult(fulfilling, r);
   return { outcome: r.outcome };
+}
+
+/**
+ * Ask the supplier what happened to a sale and finish the order. Safe to call
+ * any time, from the scheduler or a webhook. Only for suppliers with check().
+ * @returns {Promise<string>} the order's status afterwards
+ */
+async function settleOrder(ref, { by = 'settle' } = {}) {
+  let order = await orders.getByRef(ref);
+  const supplier = order && suppliers.get(order.supplier);
+  if (!order || !supplier.check) return 'SKIPPED';
+
+  if (order.status === STATUS.FULFILLING) {
+    // Fresh: the worker is still waiting for its own answer
+    if (Date.now() - new Date(order.fulfilling_at).getTime() < 120_000) return order.status;
+    order = await orders.transition(ref, STATUS.FULFILLING, STATUS.PROCESSING, {
+      set: { review_note: 'Worker stopped mid-sale; checking' }, by }) || order;
+  }
+  if (![STATUS.PROCESSING, STATUS.NEEDS_REVIEW, STATUS.DISPATCHED].includes(order.status)) return order.status;
+
+  const r = await supplier.check({
+    saleId: order.fulfilment_ref, requestId: order.rechargely_request_id,
+    preAuthToken: order.pre_auth_token, merchantRef: ref,
+  });
+  if (order.status === STATUS.DISPATCHED) {
+    // Delivered, then undone by the provider: the customer is owed their money
+    if (r.saleStatus !== 'reversed') return order.status;
+    await orders.recordAttempt(order.id, r).catch((e) => console.error(`[Worker] recordAttempt: ${e.message}`));
+    await toRefundDue(order, `${supplier.title} reversed the sale after delivery`, by, [STATUS.DISPATCHED]);
+  } else {
+    if (r.outcome !== OUTCOME.PROCESSING) {
+      await orders.recordAttempt(order.id, r).catch((e) => console.error(`[Worker] recordAttempt: ${e.message}`));
+      console.info(`[Worker] ${ref} settled → ${r.outcome} (${r.responseCode ?? '-'})`);
+    }
+    await applyAuthResult(order, r, order.status);
+  }
+  return (await orders.getByRef(ref)).status;
 }
 
 /** Last failed attempt of a job: if the order never reached FULFILLING, it's a refund. */
@@ -176,4 +220,4 @@ function startWorker() {
   return worker;
 }
 
-module.exports = { startWorker, processJob, onFailed, applyAuthResult, toRefundDue, RetryLater };
+module.exports = { startWorker, processJob, settleOrder, onFailed, applyAuthResult, toRefundDue, RetryLater };

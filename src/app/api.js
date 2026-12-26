@@ -5,6 +5,7 @@
 //   POST     /whatsapp/flows    WhatsApp Flow data endpoint (encrypted)
 //   POST     /webhook/ecocash   EcoCash payment callbacks
 //   POST     /webhook/smilepay  ZB Smile & Pay payment notices
+//   POST     /webhook/xash      Xash sale updates
 //   *        /sim/smilepay/*    Smile & Pay simulator (only when SMILEPAY_MODE=simulate)
 //   *        /admin/*           Admin API (X-Admin-Key)
 //   GET      /health            Liveness
@@ -25,6 +26,7 @@ const { routeMessage }         = require('../modules/chat/router');
 const flowEndpoint             = require('../modules/flows/endpoint');
 const paymentRoutes            = require('../modules/payments-ecocash/routes');
 const smilepayCallback         = require('../modules/payments/callback');
+const xashWebhook              = require('../modules/fulfilment/xashWebhook');
 const adminRoutes              = require('../modules/admin/routes');
 
 const app = express();
@@ -39,6 +41,7 @@ app.use('/webhook/whatsapp', createWhatsappRouter(routeMessage));
 app.use('/whatsapp/flows',   flowEndpoint);
 app.use('/webhook/ecocash',  paymentRoutes);
 app.use('/webhook/smilepay', smilepayCallback.router);
+app.use('/webhook/xash',     xashWebhook.router);
 if ((process.env.SMILEPAY_MODE || '').toLowerCase() === 'simulate') {
   app.use('/sim/smilepay', require('../modules/payments/simulator').createSimulatorRouter());
   console.info('[AirBridge:api] Smile & Pay SIMULATOR on /sim/smilepay — no real payments');
@@ -55,8 +58,8 @@ app.use((err, _req, res, _next) => {
 if (require.main === module) {
   const PORT = Number(process.env.PORT) || 3000;
   const server = app.listen(PORT, () => {
-    const mode = require('../modules/fulfilment/rechargely').isTestKey() ? 'TEST' : 'LIVE';
-    console.info(`[AirBridge:api] Listening on port ${PORT} · Rechargely ${mode} key`);
+    const supplier = require('../modules/fulfilment/supplier').active();
+    console.info(`[AirBridge:api] Listening on port ${PORT} · ${supplier.title} ${supplier.isTestKey() ? 'TEST' : 'LIVE'} key`);
   });
   const shutdown = (signal) => {
     console.info(`[AirBridge:api] ${signal} — closing HTTP server`);

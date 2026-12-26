@@ -3,8 +3,9 @@
 // If it's down, alerts and clean-up run late; orders are not affected.
 //
 //   every minute   EcoCash poll fallback for PENDING orders; expire unpaid ones
-//   every 5 min    stale FULFILLING → NEEDS_REVIEW; wallet zone check
-//   hourly (:07)   catalogue sync from Rechargely
+//   every minute   ask Xash about sales that aren't final yet
+//   every 5 min    stale FULFILLING → NEEDS_REVIEW; wallet balance and zone check
+//   hourly (:07)   catalogue sync from the supplier
 //   07:00 daily    summary to ops
 
 const { requireEnv, settings } = require('../shared/config');
@@ -24,6 +25,7 @@ function every(spec, name, fn) {
 }
 
 every('* * * * *',   'payments',  jobs.reconcilePendingPayments);
+every('* * * * *',   'settle',    jobs.settleOpenSales);
 every('*/5 * * * *', 'stale',     jobs.flagStaleFulfilling);
 every('*/5 * * * *', 'wallet',    jobs.checkWallet);
 every('7 * * * *',   'catalogue', jobs.syncCatalogue);
@@ -31,6 +33,8 @@ every('0 7 * * *',   'summary',   jobs.dailySummary);
 
 console.info(`[AirBridge:scheduler] Started (payment timeout ${settings.paymentTimeoutMinutes()} min)`);
 jobs.syncCatalogue().catch((err) => console.error(`[Scheduler] initial catalogue sync failed: ${err.message}`));
+
+jobs.checkWallet().catch((err) => console.error(`[Scheduler] initial wallet check failed: ${err.message}`));
 
 process.on('SIGTERM', () => process.exit(0));
 process.on('SIGINT',  () => process.exit(0));

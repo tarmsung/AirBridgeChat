@@ -14,7 +14,7 @@ const { settings } = require('../../shared/config');
 const { validateZimPhone } = require('../../shared/phone');
 const catalogue = require('../catalogue/catalogue');
 const { validateReference, referenceLabel, referenceKind } = require('../catalogue/references');
-const rechargely = require('../fulfilment/rechargely');
+const suppliers = require('../fulfilment/supplier');
 const wallet = require('../wallet/wallet');
 const orders = require('../orders/orders');
 const customers = require('../customers/customers');
@@ -51,6 +51,8 @@ async function billersMenu(category) {
 }
 
 function priceText(product, limits) {
+  if (catalogue.isQuoted(product)) return 'We show the amount due before you pay';
+  if (catalogue.isMonthly(product)) return `${usd(product.fixed_price)} for 1 month`;
   return product.fixed_price != null
     ? usd(product.fixed_price)
     : `Any amount from ${usd(limits.min)} to ${usd(limits.max)}`;
@@ -75,7 +77,7 @@ async function productView(productId, isNew) {
   return {
     product, limits, label,
     priceText: priceText(product, limits),
-    needsAmount: product.fixed_price == null,
+    needsAmount: product.fixed_price == null && !catalogue.isQuoted(product),
     helper: kind === 'PHONE' ? `The number to top up, e.g. 0771234567`
       : kind === 'METER' ? 'Your ZESA prepaid meter number'
         : kind === 'SMARTCARD' ? 'The number on your smartcard' : 'As shown on your bill or card',
@@ -127,49 +129,71 @@ async function checkDetails(d) {
     payerNumber = payer.normalised;
   }
 
-  const amount = product.fixed_price != null ? Number(product.fixed_price) : Math.round(Number(d.amount) * 100) / 100;
-  if (!Number.isFinite(amount) || amount < limits.min || amount > limits.max) {
+  const supplier = suppliers.active();
+  const { OUTCOME } = suppliers;
+  // For a quoted product the supplier tells us the amount, so it's checked after the quote
+  const quoted = catalogue.isQuoted(product);
+  let amount = quoted ? null
+    : product.fixed_price != null ? Number(product.fixed_price) : Math.round(Number(d.amount) * 100) / 100;
+  if (!quoted && (!Number.isFinite(amount) || amount < limits.min || amount > limits.max)) {
     return { ok: false, field: 'amount', error: `Amount must be ${usd(limits.min)} to ${usd(limits.max)}.` };
   }
 
   if (await redis.get(SUPPLIER_DOWN_KEY)) {
     return { ok: false, field: 'product', error: `${product.name} isn't available right now. Please try again in a few minutes.` };
   }
-  if (!(await wallet.canCover(amount))) {
+  const walletShort = async () => {
     await wallet.evaluate().catch(() => {});
     await alertOps({ key: 'wallet:order-refused', cooldownSeconds: 600, subject: 'Orders refused: wallet low',
-      message: `🛑 A $${amount.toFixed(2)} order was refused because the Rechargely wallet can't cover it. Top up.` });
+      message: `🛑 A $${amount.toFixed(2)} order was refused because the ${supplier.title} wallet can't cover it. Top up.` });
     return { ok: false, field: 'product', error: `Sorry, ${product.name} is temporarily unavailable. Please try later.` };
-  }
+  };
+  if (!quoted && !(await wallet.canCover(amount))) return walletShort();
 
-  const fee = catalogue.feeFor(product, amount);
   const draft = {
     customerId: customer.id, waId: d.waId, productId: product.id, productName: product.name,
     category: product.category, biller: product.biller, billReference: ref.value, referenceDisplay: ref.display,
-    referenceLabel: view.label, amount, fee, totalCharge: Number((amount + fee).toFixed(2)),
-    payerNumber, paymentMethod: method.id, customerMobile: d.waId,
+    referenceLabel: view.label, supplier: supplier.name, payerNumber, paymentMethod: method.id, customerMobile: d.waId,
     requestId: null, preAuthToken: null, preAuthAt: null, billerCustomerName: null,
   };
 
   // Pre-auth: catches a wrong number/meter before EcoCash takes any money
   const requestId = crypto.randomUUID();
-  const r = await withTimeout(rechargely.preAuth({
+  const r = await withTimeout(supplier.preAuth({
     requestId, productId: product.id, amount, billReference: ref.value, customerMobile: d.waId,
   }), d.preAuthTimeoutMs || settings.rechargelyTimeoutMs());
 
-  if (r.outcome === rechargely.OUTCOME.INVALID) {
-    return { ok: false, field: 'reference',
-      error: `The ${view.label} wasn't accepted by ${catalogue.titleCase(product.biller)}. Please check it and try again.` };
+  if (r.responseCode === 'PRICE_CHANGED') {
+    return { ok: false, field: 'product', error: `The price of ${product.name} just changed. Please choose it again in a little while.` };
   }
-  if (r.outcome === rechargely.OUTCOME.UNAVAILABLE) {
-    if (r.httpStatus >= 500 || r.responseCode === '91') {
+  if (r.outcome === OUTCOME.INVALID) {
+    return { ok: false, field: 'reference',
+      error: `The ${view.label} wasn't accepted by ${catalogue.billerTitle(product.biller)}. Please check it and try again.` };
+  }
+  if (r.outcome === OUTCOME.UNAVAILABLE) {
+    // Xash says whether the whole account is affected or just this one provider
+    if (r.supplierWide ?? (r.httpStatus >= 500 || r.responseCode === '91')) {
       await redis.set(SUPPLIER_DOWN_KEY, '1', 'EX', settings.supplierDownMinutes() * 60);
-      await alertOps({ key: 'supplier:down', cooldownSeconds: 900, subject: 'Rechargely unavailable',
-        message: `⚠️ Rechargely pre-auth failed (HTTP ${r.httpStatus} code ${r.responseCode}). New orders paused for ${settings.supplierDownMinutes()} min.` });
+      await alertOps({ key: 'supplier:down', cooldownSeconds: 900, subject: `${supplier.title} unavailable`,
+        message: `⚠️ ${supplier.title} pre-auth failed (HTTP ${r.httpStatus} code ${r.responseCode}). New orders paused for ${settings.supplierDownMinutes()} min.` });
+    } else if (r.needsOps) {
+      await alertOps({ key: `supplier:${r.responseCode}`, cooldownSeconds: 900, subject: `${supplier.title}: ${r.responseCode}`,
+        message: `⚠️ An order for ${product.name} was refused by ${supplier.title}: ${r.responseCode} ${r.message || ''}` });
     }
     return { ok: false, field: 'product', error: `${product.name} isn't available right now. Please try again in a few minutes.` };
   }
-  if (r.outcome === rechargely.OUTCOME.OK) {
+  if (quoted) {
+    if (r.outcome !== OUTCOME.OK) return { ok: false, field: 'reference', error: `${catalogue.billerTitle(product.biller)} is slow to answer. Please try again.` };
+    amount = r.amount;
+    if (!(amount > 0) || amount > limits.max) {
+      return { ok: false, field: 'product', error: `The amount due is ${usd(amount)}, which is over your ${usd(limits.max)} limit for one order.` };
+    }
+    if (!(await wallet.canCover(amount))) return walletShort();
+  }
+  const fee = catalogue.feeFor(product, amount);
+  Object.assign(draft, { amount, fee, totalCharge: Number((amount + fee).toFixed(2)) });
+
+  if (r.outcome === OUTCOME.OK) {
     Object.assign(draft, { requestId, preAuthToken: r.preAuthToken, preAuthAt: Date.now(),
       billerCustomerName: r.customerName ? String(r.customerName).slice(0, 200) : null });
   }

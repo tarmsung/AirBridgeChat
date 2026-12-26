@@ -28,8 +28,8 @@ async function create(o) {
        (customer_id, merchant_ref, category, biller, product_id, product_name, bill_reference,
         amount, platform_fee, total_charge, currency, payer_number, customer_mobile,
         biller_customer_name, rechargely_request_id, pre_auth_token, pre_auth_at, status,
-        recipient_number, destination_network, airtime_amount, payment_method, payment_provider)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'USD',$11,$12,$13,$14,$15,CASE WHEN $15::text IS NULL THEN NULL ELSE NOW() END,'PENDING',$16,$17,$18,$19,$20)
+        recipient_number, destination_network, airtime_amount, payment_method, payment_provider, supplier)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'USD',$11,$12,$13,$14,$15,CASE WHEN $15::text IS NULL THEN NULL ELSE NOW() END,'PENDING',$16,$17,$18,$19,$20,$21)
      RETURNING id`,
     [o.customerId, o.merchantRef, o.category, o.biller, o.productId, o.productName, o.billReference,
       o.amount, o.fee, o.totalCharge, o.payerNumber, o.customerMobile,
@@ -38,7 +38,8 @@ async function create(o) {
       /AIRTIME/.test(o.category) ? o.billReference : null,
       /AIRTIME/.test(o.category) ? o.biller : null,
       /AIRTIME/.test(o.category) ? o.amount : null,
-      o.paymentMethod || 'ECOCASH', o.paymentProvider || 'ecocash']);
+      o.paymentMethod || 'ECOCASH', o.paymentProvider || 'ecocash',
+      o.supplier || 'rechargely']);
   return rows[0].id;
 }
 
@@ -46,6 +47,11 @@ async function create(o) {
 async function setPaymentRef(merchantRef, ref) {
   if (!ref) return;
   await db.query('UPDATE transactions SET payment_ref = $2 WHERE merchant_ref = $1', [merchantRef, String(ref).slice(0, 100)]);
+}
+
+/** Remember the supplier's own id for a sale that isn't final yet. */
+async function setFulfilmentRef(merchantRef, ref) {
+  await db.query('UPDATE transactions SET fulfilment_ref = $2 WHERE merchant_ref = $1', [merchantRef, String(ref).slice(0, 120)]);
 }
 
 async function getByRef(merchantRef) {
@@ -94,7 +100,7 @@ async function transition(merchantRef, from, to, { set = {}, by, meta } = {}) {
   return getByRef(merchantRef);
 }
 
-/** Store one Rechargely call and its raw response. */
+/** Store one supplier call and its raw response. */
 async function recordAttempt(orderId, r) {
   await db.query(
     `INSERT INTO fulfilment_attempts
@@ -127,4 +133,4 @@ async function attemptsFor(merchantRef) {
   return rows;
 }
 
-module.exports = { STATUS, create, getByRef, setPaymentRef, transition, recordAttempt, list, attemptsFor };
+module.exports = { STATUS, create, getByRef, setPaymentRef, setFulfilmentRef, transition, recordAttempt, list, attemptsFor };

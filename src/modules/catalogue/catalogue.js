@@ -1,5 +1,6 @@
 // src/modules/catalogue/catalogue.js
-// Products synced from Rechargely, with AirBridge's own switches and prices.
+// Products synced from the active supplier (Rechargely or Xash), with
+// AirBridge's own switches and prices.
 //
 //  - sync(): copies GET /public/products/product/all into `products`. Sync
 //    only writes Rechargely's fields; enabled/fees/limits/sort are yours.
@@ -15,6 +16,7 @@
 const db = require('../../shared/db');
 const { settings } = require('../../shared/config');
 const { pick } = require('../fulfilment/rechargely');
+const { normaliseXash } = require('./xashProducts');
 
 const SELLING_CURRENCY = 'USD';
 
@@ -33,10 +35,14 @@ const CATEGORY_DEFAULTS = {
   WHATSAPP:      { name: 'WhatsApp bundles', sort: 8 },
   VOICE:         { name: 'Voice bundles', sort: 9 },
   SMS:           { name: 'SMS bundles', sort: 10 },
+  INTERNET:      { name: 'Internet bills', sort: 5 },
+  WATER:         { name: 'Water bills', sort: 2 },
+  EDUCATION:     { name: 'School & university fees', sort: 11 },
 };
 
 // Display names for billers that titleCase gets wrong
-const BILLER_TITLES = { ECONET: 'Econet', NETONE: 'NetOne', TELECEL: 'Telecel', DSTV: 'DStv', ZESA: 'ZESA', ZOL: 'ZOL' };
+const BILLER_TITLES = { ECONET: 'Econet', NETONE: 'NetOne', TELECEL: 'Telecel', DSTV: 'DStv', ZESA: 'ZESA', ZOL: 'ZOL',
+  TELONE: 'TelOne', ZINWA: 'ZINWA', MSU: 'MSU' };
 const billerTitle = (b) => BILLER_TITLES[upper(b)] || titleCase(b);
 
 const PHONE_CATEGORY = /AIRTIME|DATA|VOICE|WHATSAPP|SMS/;
@@ -85,23 +91,33 @@ function normalise(raw) {
 }
 
 /**
- * Upsert the catalogue. `fetchProducts` is the Rechargely getProducts function.
+ * Upsert the catalogue from one supplier; everything it doesn't list, including
+ * other suppliers' products, is hidden.
+ * @param {function} fetchProducts - the supplier's getProducts
+ * @param {string} [supplier]
  * @returns {Promise<{total, created, hidden}>}
  */
-async function sync(fetchProducts) {
+async function sync(fetchProducts, supplier = 'rechargely') {
   const list = await fetchProducts();
-  const products = list.map((raw) => ({ ...normalise(raw), raw }))
-    .filter((p) => Number.isInteger(p.id) && p.id > 0 && p.category && p.biller);
+  const toColumns = supplier === 'xash' ? normaliseXash : normalise;
+  const products = list.map((raw) => ({ code: null, ...toColumns(raw), raw }))
+    .filter((p) => ((Number.isInteger(p.id) && p.id > 0) || p.code) && p.category && p.biller);
+  // An empty list is a supplier fault, not an empty shop
+  if (products.length === 0) throw new Error(`${supplier} returned no usable products`);
 
   const client = await db.getClient();
   let created = 0;
   try {
     await client.query('BEGIN');
     for (const p of products) {
+      if (p.code) { // products known by code keep the id they were first given
+        const known = await client.query('SELECT id FROM products WHERE supplier = $1 AND code = $2', [supplier, p.code]);
+        p.id = known.rows[0]?.id ?? (await client.query(`SELECT nextval('product_code_id_seq')::int AS id`)).rows[0].id;
+      }
       const { rows } = await client.query(
         `INSERT INTO products (id, category, biller, name, currency, fixed_price, min_amount, max_amount,
-                               reference_label, raw, available, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+                               reference_label, raw, available, supplier, code, synced_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW())
          ON CONFLICT (id) DO UPDATE SET
            category = EXCLUDED.category, biller = EXCLUDED.biller, name = EXCLUDED.name,
            currency = EXCLUDED.currency, fixed_price = EXCLUDED.fixed_price,
@@ -110,7 +126,7 @@ async function sync(fetchProducts) {
            available = EXCLUDED.available, synced_at = NOW()
          RETURNING (xmax = 0) AS inserted`,
         [p.id, p.category, p.biller, p.name, p.currency, p.fixed_price, p.min_amount, p.max_amount,
-          p.reference_label, JSON.stringify(p.raw), p.available]);
+          p.reference_label, JSON.stringify(p.raw), p.available, supplier, p.code]);
       if (rows[0].inserted) created++;
       await client.query(
         `INSERT INTO category_settings (category, display_name, sort_order) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
@@ -171,6 +187,10 @@ async function getSellable(productId) {
   return rows[0] || null;
 }
 
+/** The supplier decides the price (e.g. an insurance premium): shown before the customer pays. */
+const isQuoted = (product) => product.supplier === 'xash' && product.raw?.kind === 'quoted';
+const isMonthly = (product) => product.supplier === 'xash' && product.raw?.kind === 'monthly';
+
 // ─── Pricing ─────────────────────────────────────────────────────────────────
 
 /** Fee for `amount`: product fee if set, otherwise the category fee. */
@@ -200,5 +220,5 @@ function amountLimits(product, isNewCustomer) {
 
 module.exports = {
   normalise, sync, listCategories, listBillers, listProducts, getSellable,
-  feeFor, amountLimits, titleCase, billerTitle, cleanName, CATEGORY_DEFAULTS, SELLING_CURRENCY,
+  isQuoted, isMonthly, feeFor, amountLimits, titleCase, billerTitle, cleanName, CATEGORY_DEFAULTS, SELLING_CURRENCY,
 };

@@ -340,7 +340,7 @@ test('admin API: key required; dashboard and review list work', async () => {
   try {
     assert.strictEqual((await fetch(`${base}/dashboard`)).status, 401);
     const d = await (await fetch(`${base}/dashboard`, { headers: { 'X-Admin-Key': 'admin-key' } })).json();
-    assert.strictEqual(d.rechargelyMode, 'test');
+    assert.strictEqual(d.supplierMode, 'test');
     assert.ok(d.byStatus.DISPATCHED >= 1);
     const rv = await (await fetch(`${base}/review`, { headers: { 'X-Admin-Key': 'admin-key' } })).json();
     assert.ok(Array.isArray(rv.orders));

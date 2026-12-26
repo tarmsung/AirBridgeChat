@@ -208,4 +208,7 @@ async function auth(req) {
   return result('AUTH', request, OUTCOME.UNKNOWN, base);
 }
 
-module.exports = { preAuth, auth, getProducts, getToken, resetToken, isTestKey, pick, OUTCOME };
+module.exports = {
+  name: 'rechargely', title: 'Rechargely', preAuthTtlSeconds: () => settings.preAuthTtlSeconds(),
+  preAuth, auth, getProducts, getToken, resetToken, isTestKey, pick, OUTCOME,
+};

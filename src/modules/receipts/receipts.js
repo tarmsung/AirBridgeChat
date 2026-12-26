@@ -20,10 +20,11 @@ function displayRef(order) {
   return referenceKind(order.category) === 'PHONE' && r.startsWith('263') ? `0${r.slice(3)}` : r;
 }
 
-/** Group a ZESA token into blocks of 4 for readability. */
-const groupToken = (t) => String(t).replace(/[\s-]+/g, '').replace(/(\d{4})(?=\d)/g, '$1 ');
+/** Group a ZESA token into blocks of 4 for readability. Several tokens (one per line) stay in order, each bold. */
+const groupToken = (t) => String(t).split('\n')
+  .map((x) => x.replace(/[\s-]+/g, '').replace(/(\d{4})(?=\d)/g, '$1 ')).join('*\n*');
 
-/** Success receipt. `receipt` holds { reference, token, units } from Rechargely. */
+/** Success receipt. `receipt` holds { reference, token, units } from the supplier. */
 function success(order, receipt = {}) {
   const kind = referenceKind(order.category);
   const ref = receipt.reference ? `\n🔖 Ref: ${receipt.reference}` : '';

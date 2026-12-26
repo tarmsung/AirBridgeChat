@@ -26,17 +26,18 @@ const settings = {
 
 const COMMON = ['DATABASE_URL', 'REDIS_URL'];
 const WHATSAPP_SEND = ['WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_ACCESS_TOKEN'];
-const RECHARGELY = ['RECHARGELY_API_KEY', 'RECHARGELY_API_SECRET'];
+const SUPPLIER = (process.env.SUPPLIER || 'rechargely').toLowerCase() === 'xash'
+  ? ['XASH_API_KEY'] : ['RECHARGELY_API_KEY', 'RECHARGELY_API_SECRET'];
 const ECOCASH = ['ECOCASH_BASE_URL', 'ECOCASH_API_KEY'];
 
 const REQUIRED = {
   api: [
-    ...COMMON, ...WHATSAPP_SEND, ...RECHARGELY, ...ECOCASH,
+    ...COMMON, ...WHATSAPP_SEND, ...SUPPLIER, ...ECOCASH,
     'WHATSAPP_APP_SECRET', 'WHATSAPP_VERIFY_TOKEN',
     'ECOCASH_CALLBACK_URL', 'ECOCASH_WEBHOOK_SECRET', 'ADMIN_API_KEY',
   ],
-  worker:    [...COMMON, ...WHATSAPP_SEND, ...RECHARGELY],
-  scheduler: [...COMMON, ...WHATSAPP_SEND, ...RECHARGELY, ...ECOCASH],
+  worker:    [...COMMON, ...WHATSAPP_SEND, ...SUPPLIER],
+  scheduler: [...COMMON, ...WHATSAPP_SEND, ...SUPPLIER, ...ECOCASH],
 };
 
 /**
@@ -49,6 +50,22 @@ function requireEnv(processName) {
     console.error(`[Startup:${processName}] Missing environment variables: ${missing.join(', ')}`);
     process.exit(1);
   }
+  try { assertPaymentsMatchSupplier(); } catch (err) {
+    console.error(`[Startup:${processName}] ${err.message}`);
+    process.exit(1);
+  }
 }
 
-module.exports = { requireEnv, settings };
+/**
+ * Simulated payments with a live supplier key would hand out real airtime and
+ * tokens for free: refuse to run at all.
+ */
+function assertPaymentsMatchSupplier() {
+  const { activeName, active } = require('../modules/fulfilment/supplier');
+  const simulated = (process.env.SMILEPAY_MODE || '').toLowerCase() === 'simulate';
+  if (simulated && !active().isTestKey()) {
+    throw new Error(`SMILEPAY_MODE=simulate can't be used with a live ${activeName()} key: customers would get real products without paying`);
+  }
+}
+
+module.exports = { requireEnv, assertPaymentsMatchSupplier, settings };

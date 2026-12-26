@@ -6,7 +6,8 @@ const { settings } = require('../shared/config');
 const orders = require('../modules/orders/orders');
 const wallet = require('../modules/wallet/wallet');
 const catalogue = require('../modules/catalogue/catalogue');
-const rechargely = require('../modules/fulfilment/rechargely');
+const suppliers = require('../modules/fulfilment/supplier');
+const { settleOrder } = require('../modules/fulfilment/worker');
 const receipts = require('../modules/receipts/receipts');
 const { reconcilePayment } = require('../modules/payments/reconcile');
 const { sendText } = require('../modules/messaging/client');
@@ -28,11 +29,33 @@ async function reconcilePendingPayments() {
   return results;
 }
 
+/**
+ * Xash sales can be looked up, so an order that isn't final (or whose worker
+ * died mid-sale) is settled by asking, not by a person.
+ */
+async function settleOpenSales() {
+  const { rows } = await db.query(
+    `SELECT merchant_ref, fulfilling_at < NOW() - INTERVAL '24 hours' AS overdue FROM transactions
+     WHERE supplier = 'xash' AND (status = 'PROCESSING'
+       OR (status = 'FULFILLING' AND fulfilling_at < NOW() - INTERVAL '2 minutes'))
+     ORDER BY fulfilling_at LIMIT 100`);
+  const results = {};
+  for (const r of rows) {
+    const status = await settleOrder(r.merchant_ref, { by: 'scheduler.settle' });
+    results[status] = (results[status] || 0) + 1;
+    if (r.overdue && status === 'PROCESSING') {
+      await alertOps({ key: `xash:overdue:${r.merchant_ref}`, cooldownSeconds: 86400, subject: `Xash sale stuck ${r.merchant_ref}`,
+        message: `⏳ A Xash sale has been pending for over 24 hours. Ask Xash support; do not sell it again.\n${r.merchant_ref}` });
+    }
+  }
+  return results;
+}
+
 /** FULFILLING for too long = the worker died around auth. Never retry: review. */
 async function flagStaleFulfilling() {
   const { rows } = await db.query(
     `SELECT merchant_ref FROM transactions
-     WHERE status = 'FULFILLING' AND fulfilling_at < NOW() - make_interval(mins => $1)`,
+     WHERE status = 'FULFILLING' AND supplier = 'rechargely' AND fulfilling_at < NOW() - make_interval(mins => $1)`,
     [settings.fulfillingStaleMinutes()]);
   for (const { merchant_ref: ref } of rows) {
     const o = await orders.transition(ref, orders.STATUS.FULFILLING, orders.STATUS.NEEDS_REVIEW, {
@@ -46,14 +69,32 @@ async function flagStaleFulfilling() {
   return rows.length;
 }
 
-const checkWallet = () => wallet.evaluate();
+/** Match our ledger to the supplier's real balance (when it can tell us), then check the zone. */
+async function checkWallet() {
+  const supplier = suppliers.active();
+  if (supplier.getBalance) {
+    // Mid-sale the two can't agree, so leave it for the next run
+    const busy = await db.query(`SELECT 1 FROM transactions WHERE status = 'FULFILLING' LIMIT 1`);
+    if (busy.rowCount === 0) {
+      try {
+        const real = await supplier.getBalance();
+        const diff = Number((real - Number((await wallet.getAccount()).balance)).toFixed(2));
+        if (diff !== 0) await wallet.adjust({ amount: diff, reference: `sync:${Date.now()}`, note: `Matched to the ${supplier.title} balance` });
+      } catch (err) {
+        console.error(`[Scheduler] ${supplier.title} balance check failed: ${err.message}`);
+      }
+    }
+  }
+  return wallet.evaluate();
+}
 
 async function syncCatalogue() {
-  const r = await catalogue.sync(rechargely.getProducts);
+  const supplier = suppliers.active();
+  const r = await catalogue.sync(supplier.getProducts, supplier.name);
   console.info(`[Scheduler] catalogue: ${r.total} products, ${r.created} new (off by default), ${r.hidden} hidden`);
   if (r.created > 0) {
-    await alertOps({ key: 'catalogue:new', cooldownSeconds: 3600, subject: 'New Rechargely products',
-      message: `🆕 ${r.created} new product(s) synced from Rechargely. They are switched OFF until you enable them.` });
+    await alertOps({ key: 'catalogue:new', cooldownSeconds: 3600, subject: `New ${supplier.title} products`,
+      message: `🆕 ${r.created} new product(s) synced from ${supplier.title}. They are switched OFF until you enable them.` });
   }
   return r;
 }
@@ -69,7 +110,8 @@ async function dailySummary() {
   const todo = open.rows.map((r) => `  ${r.status}: ${r.n}`).join('\n') || '  nothing';
   await alertOps({ subject: 'Daily summary',
     message: `📊 AirBridge daily summary\nWallet: $${Number(account.balance).toFixed(2)} (${wallet.getZone(account)})\n` +
-      `Last 24h:\n${lines}\nNeeds action:\n${todo}\nReconcile the wallet against the Rechargely Transactions report.` });
+      `Last 24h:\n${lines}\nNeeds action:\n${todo}` +
+      `${suppliers.active().getBalance ? '' : '\nReconcile the wallet against the Rechargely Transactions report.'}` });
 }
 
-module.exports = { reconcilePendingPayments, flagStaleFulfilling, checkWallet, syncCatalogue, dailySummary };
+module.exports = { reconcilePendingPayments, settleOpenSales, flagStaleFulfilling, checkWallet, syncCatalogue, dailySummary };

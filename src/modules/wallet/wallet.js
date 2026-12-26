@@ -1,5 +1,6 @@
 // src/modules/wallet/wallet.js
-// Local ledger that mirrors AirBridge's Rechargely USD wallet.
+// Local ledger that mirrors AirBridge's USD wallet with the supplier. With Xash
+// the scheduler matches it to the real balance every 5 minutes.
 //
 // Rechargely holds the real money and (for now) has no balance API, so we
 // keep our own running balance:
@@ -115,12 +116,12 @@ async function evaluate() {
   if (zone === 'CRITICAL') {
     await redis.set(BLOCK_KEY, '1');
     await alertOps({ key: 'wallet:CRITICAL', cooldownSeconds: 300, subject: 'Wallet CRITICAL — orders blocked',
-      message: `🚨 Rechargely wallet CRITICAL\nBalance: $${balance.toFixed(2)}\nNew orders are blocked until you top up.` });
+      message: `🚨 Supplier wallet CRITICAL\nBalance: $${balance.toFixed(2)}\nNew orders are blocked until you top up.` });
   } else {
     await redis.del(BLOCK_KEY);
     if (zone === 'WARNING') {
       await alertOps({ key: 'wallet:WARNING', cooldownSeconds: 900, subject: 'Wallet low',
-        message: `⚠️ Rechargely wallet low\nBalance: $${balance.toFixed(2)} (low mark $${Number(account.low_water_mark).toFixed(2)})` });
+        message: `⚠️ Supplier wallet low\nBalance: $${balance.toFixed(2)} (low mark $${Number(account.low_water_mark).toFixed(2)})` });
     }
   }
   return { zone, balance };
