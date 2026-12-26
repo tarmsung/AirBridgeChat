@@ -55,11 +55,17 @@ router.post('/', async (req, res) => {
   const { event_id: id, type, reference } = req.body || {};
   const seenKey = `xash:event:${id}`;
   try {
-    if (id && !(await redis.set(seenKey, '1', 'EX', 7 * 86400, 'NX'))) return res.json({ ok: true, duplicate: true });
+    // "busy" until the work is finished: a repeat that arrives meanwhile must be sent
+    // again later, or the event is lost if the first attempt then fails
+    if (id && !(await redis.set(seenKey, 'busy', 'EX', 300, 'NX'))) {
+      if ((await redis.get(seenKey)) === 'busy') return res.status(503).json({ error: 'Still working on it' });
+      return res.json({ ok: true, duplicate: true });
+    }
     console.info(`[Xash] ${type} ${reference || ''}`);
     if (/^transaction\./.test(type || '') && reference) await settleOrder(reference, { by: 'xash.webhook' });
     const warning = await accountAlert(req.body || {});
     if (warning) await alertOps(warning);
+    if (id) await redis.set(seenKey, 'done', 'EX', 7 * 86400);
     return res.json({ ok: true });
   } catch (err) {
     console.error(`[Xash] webhook ${type} ${reference || ''} failed: ${err.message}`);

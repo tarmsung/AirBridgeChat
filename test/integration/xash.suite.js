@@ -289,6 +289,23 @@ test('webhook: signature required; reversal after delivery → refund due, once'
   } finally { server.close(); }
 });
 
+test('webhook: a repeat that arrives mid-work is not marked as handled', async () => {
+  const redis = require('../../src/shared/redis');
+  const server = m.app.listen(0);
+  const post = () => {
+    const raw = JSON.stringify({ event_id: 'evt_busy', type: 'webhook.test' }); const ts = String(Math.floor(Date.now() / 1000));
+    return fetch(`http://127.0.0.1:${server.address().port}/webhook/xash`, { method: 'POST', body: raw, headers: { 'Content-Type': 'application/json',
+      'X-Xash-Timestamp': ts, 'X-Xash-Signature': crypto.createHmac('sha256', 'whsec_x').update(`${ts}.${raw}`).digest('hex') } });
+  };
+  try {
+    await redis.set('xash:event:evt_busy', 'busy', 'EX', 300);
+    assert.strictEqual((await post()).status, 503, 'Xash will send it again');
+    await redis.del('xash:event:evt_busy'); // the first attempt failed
+    assert.deepStrictEqual(await (await post()).json(), { ok: true });
+    assert.deepStrictEqual(await (await post()).json(), { ok: true, duplicate: true });
+  } finally { server.close(); }
+});
+
 test('webhook: account warnings reach ops, once each', async () => {
   const server = m.app.listen(0);
   const ops = () => fakes.state.sent.filter((x) => x.to === '263770000001').map(textOf);
