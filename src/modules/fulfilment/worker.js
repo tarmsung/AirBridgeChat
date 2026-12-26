@@ -24,6 +24,7 @@ const orders     = require('../orders/orders');
 const wallet     = require('../wallet/wallet');
 const receipts   = require('../receipts/receipts');
 const customers  = require('../customers/customers');
+const { selfFunding } = require('../payments/methods');
 const { sendText }  = require('../messaging/client');
 const { alertOps }  = require('../alerts/ops');
 const { destroySession } = require('../chat/session');
@@ -44,7 +45,7 @@ async function toRefundDue(order, reason, by, from = [STATUS.PAID, STATUS.FULFIL
   await sendText(moved.whatsapp_number, receipts.refundDue(moved));
   await destroySession(moved.whatsapp_number);
   await alertOps({ subject: `Refund due ${moved.merchant_ref}`,
-    message: `💸 REFUND DUE\n${describe(moved)}\nPay back $${Number(moved.total_charge).toFixed(2)} to ${receipts.paidWith(moved)} (${moved.payment_provider || 'ecocash'} ref ${moved.payment_ref || moved.ecocash_ref || '-'})\nReason: ${reason}` });
+    message: `💸 REFUND DUE\n${describe(moved)}\nPay back $${Number(moved.total_charge).toFixed(2)} to ${receipts.paidWith(moved)} (${moved.payment_provider || 'ecocash'} ref ${moved.payment_ref || moved.ecocash_ref || '-'})\nReason: ${reason}${moved.payment_provider === 'xash' ? '\nXash has no refunds: send it from your own wallet.' : ''}` });
 }
 
 /** Map one auth result onto the order. Never throws. */
@@ -116,7 +117,7 @@ async function processJob(job) {
   }
 
   // 1. Wallet must cover it (retry; ops can top up meanwhile)
-  if (!(await wallet.canCover(order.amount))) {
+  if (!selfFunding(order.payment_provider, order.supplier) && !(await wallet.canCover(order.amount))) {
     await wallet.evaluate();
     await alertOps({ key: 'wallet:cannot-cover', cooldownSeconds: 600, subject: 'Paid order waiting for wallet top-up',
       message: `💰 Wallet can't cover a paid order — top up now or it will be refunded\n${describe(order)}` });

@@ -6,6 +6,7 @@
 //   every minute   ask Xash about sales that aren't final yet
 //   every 5 min    stale FULFILLING → NEEDS_REVIEW; wallet balance and zone check
 //   hourly (:07)   catalogue sync from the supplier
+//   hourly (:37)   Xash payments that arrived after their order was cancelled
 //   07:00 daily    summary to ops
 
 const { requireEnv, settings } = require('../shared/config');
@@ -29,6 +30,7 @@ every('* * * * *',   'settle',    jobs.settleOpenSales);
 every('*/5 * * * *', 'stale',     jobs.flagStaleFulfilling);
 every('*/5 * * * *', 'wallet',    jobs.checkWallet);
 every('7 * * * *',   'catalogue', jobs.syncCatalogue);
+every('37 * * * *',  'late',      jobs.findLatePayments);
 every('0 7 * * *',   'summary',   jobs.dailySummary);
 
 console.info(`[AirBridge:scheduler] Started (payment timeout ${settings.paymentTimeoutMinutes()} min)`);

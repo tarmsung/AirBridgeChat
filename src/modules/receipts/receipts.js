@@ -11,7 +11,7 @@ const usd = (v) => `$${Number(v).toFixed(2)}`;
 /** "EcoCash 0771234567", "your InnBucks wallet", "your card"… */
 function paidWith(order) {
   const m = METHODS.find((x) => x.id === (order.payment_method || 'ECOCASH')) || METHODS[0];
-  if (m.kind === 'PUSH') return `${m.title}${order.payer_number ? ` 0${String(order.payer_number).slice(3)}` : ''}`;
+  if (m.kind === 'PUSH' || order.payer_number) return `${m.title}${order.payer_number ? ` 0${String(order.payer_number).slice(3)}` : ''}`;
   return m.id === 'CARD' ? 'the card you paid with' : `your ${m.title} wallet`;
 }
 

@@ -29,7 +29,8 @@ const PRODUCTS = [
 
 /** Behaviour follows the last four digits of the number bought for. */
 function startXash() {
-  const st = { quotes: new Map(), sales: new Map(), posts: 0, balance: '1000.00', price: {}, products: PRODUCTS, expired: new Set() };
+  const st = { quotes: new Map(), sales: new Map(), posts: 0, balance: '1000.00', price: {}, products: PRODUCTS, expired: new Set(),
+    cols: new Map(), colPosts: 0, confirms: 0 };
   const server = http.createServer((req, res) => {
     let raw = ''; req.on('data', (c) => { raw += c; });
     req.on('end', () => {
@@ -40,6 +41,38 @@ function startXash() {
       const url = new URL(req.url, 'http://x');
       if (url.pathname === '/products') return send(200, { data: st.products, meta: { next_cursor: null } });
       if (url.pathname === '/balances') return send(200, { data: { currency: 'USD', available: st.balance, reserved: '0.00' } });
+      // Payments: behaviour follows the cents of the amount
+      if (url.pathname === '/collections' && req.method === 'POST') {
+        st.colPosts++;
+        const had = st.cols.get(body.reference);
+        if (had) return had.key === req.headers['idempotency-key'] ? send(200, { data: had.col }) : fail(409, 'IDEMPOTENCY_CONFLICT');
+        const cents = body.amount.slice(-2);
+        if (cents === '09') return fail(409, 'LIMIT_EXCEEDED');
+        if (cents === '03') return fail(503, 'UPSTREAM_UNAVAILABLE');
+        if (cents === '08') return req.socket.destroy();                                             // never arrives
+        const col = { id: `col_${st.cols.size + 1}`, reference: body.reference, method: body.method, phone: body.customer_phone, amount: body.amount,
+          status: cents === '05' ? 'failed' : 'pending', failure_code: cents === '05' ? 'PROVIDER_REJECTED' : null, wrong: 0,
+          next_action: { type: { ecocash: 'approve_on_phone', omari: 'submit_otp', innbucks: 'pay_code' }[body.method], ...(body.method === 'innbucks' ? { code: '314172853' } : {}) } };
+        st.cols.set(body.reference, { key: req.headers['idempotency-key'], col });
+        if (cents === '07') return req.socket.destroy();                                             // started, but we never hear
+        return send(202, { data: col });
+      }
+      if (url.pathname === '/collections') {
+        const all = [...st.cols.values()].map((x) => x.col);
+        const ref = url.searchParams.get('reference');
+        return send(200, { data: ref ? all.filter((c) => c.reference === ref).map((c) => ({ ...c, status: 'pending' })) /* the list lags */ : all.filter((c) => c.status === url.searchParams.get('status')), meta: { next_cursor: null } });
+      }
+      const confirming = /^\/collections\/(col_\d+)\/confirm$/.exec(url.pathname);
+      if (confirming) {
+        st.confirms++;
+        const { col } = [...st.cols.values()].find((x) => x.col.id === confirming[1]);
+        if (col.status !== 'pending') return fail(422, 'VALIDATION_FAILED');
+        if (body.otp === '12345') { col.status = 'completed'; return send(200, { data: col }); }
+        if (++col.wrong === 5) Object.assign(col, { status: 'failed', failure_code: 'OTP_ATTEMPTS_EXCEEDED' });
+        return fail(422, 'OTP_INVALID');
+      }
+      const oneCol = /^\/collections\/(col_\d+)$/.exec(url.pathname);
+      if (oneCol) return send(200, { data: [...st.cols.values()].find((x) => x.col.id === oneCol[1]).col });
       if (url.pathname === '/quotes') {
         const p = PRODUCTS.find((x) => x.code === body.product);
         const to = body.recipient.phone || body.recipient.meter || body.recipient.account;
@@ -327,6 +360,143 @@ test('webhook: account warnings reach ops, once each', async () => {
     assert.match(got[0], /\$12\.40 left/); assert.match(got[1], /sell in a day/); assert.match(got[2], /PAUSED/);
   } finally { server.close(); }
 });
+
+// ─── Customers paying through Xash ───
+async function withXashPay(fn) {
+  process.env.PAYMENT_PROVIDER = 'xash';
+  try { return await fn(); } finally { process.env.PAYMENT_PROVIDER = 'ecocash'; }
+}
+const colOf = (ref) => xash.st.cols.get(ref).col;
+async function payOrder(payMethod, amount, payer) {
+  const from = customer();
+  const r = await m.ordering.checkDetails({ waId: from, productId: ids['econet.airtime'], reference: '0771231234', amount, payMethod, payer: payer || from });
+  assert.ok(r.ok, r.error);
+  const ref = crypto.randomUUID();
+  return { from, ref, r, placed: await m.ordering.placeOrder(r.draft, ref), go: () => m.worker.processJob({ data: { merchantRef: ref } }) };
+}
+async function xashEvent(server, event) {
+  const raw = JSON.stringify({ event_id: crypto.randomUUID(), ...event }); const ts = String(Math.floor(Date.now() / 1000));
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/webhook/xash`, { method: 'POST', body: raw, headers: { 'Content-Type': 'application/json',
+    'X-Xash-Timestamp': ts, 'X-Xash-Signature': crypto.createHmac('sha256', 'whsec_x').update(`${ts}.${raw}`).digest('hex') } });
+  return r.status;
+}
+
+test('xash pay: three ways; EcoCash needs 077/078; O\'mari takes any mobile number', () => withXashPay(async () => {
+  assert.deepStrictEqual(m.ordering.paymentMethods().map((x) => x.id), ['ECOCASH', 'INNBUCKS', 'OMARI']);
+  const ask = (payMethod, payer) => m.ordering.checkDetails({ waId: customer(), productId: ids['econet.airtime'], reference: '0771231234', amount: 1, payMethod, payer });
+  assert.strictEqual((await ask('ECOCASH', '0712345678')).field, 'payer');
+  assert.match((await ask('ECOCASH', '0791234567')).error, /077 or 078/);
+  assert.ok((await ask('OMARI', '0712345678')).ok);
+  assert.strictEqual((await ask('OMARI', '')).field, 'payer');
+  assert.ok((await ask('INNBUCKS', '')).ok);
+  assert.strictEqual((await ask('CARD', '')).field, 'payMethod');
+}));
+
+test('xash pay: EcoCash → webhook → delivered, even with an empty wallet', () => withXashPay(async () => {
+  const server = m.app.listen(0);
+  const { balance } = await m.wallet.getAccount();
+  try {
+    await m.wallet.adjust({ amount: -Number(balance), reference: 'empty', note: 'test' });
+    await m.wallet.evaluate();
+    const o = await payOrder('ECOCASH', 2);
+    assert.ok(o.placed.ok, o.placed.text); assert.match(o.placed.text, /Approve the payment/); assert.match(o.placed.text, /Test payment/);
+    assert.strictEqual(colOf(o.ref).phone, o.from);
+    assert.strictEqual(await xashEvent(server, { type: 'collection.completed', reference: o.ref }), 200);
+    assert.strictEqual(await statusOf(o.ref), 'PENDING', 'the event alone proves nothing: Xash still says pending');
+    colOf(o.ref).status = 'completed';
+    await xashEvent(server, { type: 'collection.completed', reference: o.ref });
+    assert.strictEqual(await statusOf(o.ref), 'PAID');
+    await o.go();
+    assert.strictEqual(await statusOf(o.ref), 'DISPATCHED');
+    assert.strictEqual(Number((await m.wallet.getAccount()).balance), 0, 'paid in 2, bought 2');
+  } finally {
+    server.close();
+    await m.wallet.adjust({ amount: Number(balance), reference: 'refill', note: 'test' }); await m.wallet.evaluate();
+  }
+}));
+
+test('xash pay: O\'mari code sent in the chat; a wrong one can be tried again', () => withXashPay(async () => {
+  const o = await payOrder('OMARI', 3, '0712345678');
+  assert.strictEqual(o.placed.awaitOtp, true); assert.match(o.placed.text, /0712345678/);
+  await require('../../src/modules/chat/session').setSession(o.from, { step: 'AWAITING_PAYMENT', merchantRef: o.ref, awaitOtp: true });
+  await m.router.routeMessage(o.from, 'hi', 'T'); assert.match(last(o.from), /waiting for your O'mari code/);
+  await m.router.routeMessage(o.from, '11111', 'T'); assert.match(last(o.from), /isn't right/);
+  assert.strictEqual(await statusOf(o.ref), 'PENDING');
+  await m.router.routeMessage(o.from, '123 45', 'T'); assert.match(last(o.from), /Payment received/);
+  assert.strictEqual(await statusOf(o.ref), 'PAID');
+}));
+
+test('xash pay: five wrong O\'mari codes end the payment, nothing charged', () => withXashPay(async () => {
+  const o = await payOrder('OMARI', 3);
+  for (let i = 0; i < 4; i++) assert.match(await m.ordering.submitOtp(o.ref, '11111'), /isn't right/);
+  assert.strictEqual(await m.ordering.submitOtp(o.ref, '11111'), null);
+  assert.strictEqual(await statusOf(o.ref), 'FAILED'); assert.match(last(o.from), /nothing was charged/);
+}));
+
+test('xash pay: InnBucks shows the code to pay with', () => withXashPay(async () => {
+  const o = await payOrder('INNBUCKS', 1); assert.match(o.placed.text, /314172853/); assert.strictEqual(o.placed.awaitOtp, false);
+}));
+
+test('xash pay: refused, over the limit or down → order closed, not charged', () => withXashPay(async () => {
+  for (const [amount, says] of [[2.05, /not been charged/], [2.09, /another way to pay/], [2.03, /not been charged/]]) {
+    const o = await payOrder('ECOCASH', amount);
+    assert.strictEqual(o.placed.ok, false); assert.match(o.placed.text, says); assert.strictEqual(await statusOf(o.ref), 'FAILED');
+  }
+}));
+
+test('xash pay: lost answers never charge twice, and never close an order that may be paid', () => withXashPay(async () => {
+  const lost = await payOrder('ECOCASH', 2.07); // started, answer lost: the repeat returns the original
+  assert.ok(lost.placed.ok); assert.match(lost.placed.text, /Approve the payment/);
+  assert.strictEqual([...xash.st.cols.keys()].filter((k) => k === lost.ref).length, 1);
+  const gone = await payOrder('ECOCASH', 2.08); // no answer at all
+  assert.ok(gone.placed.ok); assert.match(gone.placed.text, /slow to answer/);
+  assert.strictEqual(await statusOf(gone.ref), 'PENDING');
+  assert.strictEqual(await m.payments.reconcilePayment(gone.ref, { expire: true }), 'EXPIRED');
+}));
+
+test('xash pay: money that arrives after the order was cancelled still buys it, once', () => withXashPay(async () => {
+  const o = await payOrder('INNBUCKS', 4);
+  assert.strictEqual(await m.payments.reconcilePayment(o.ref, { expire: true }), 'EXPIRED');
+  assert.strictEqual(await m.jobs.findLatePayments(), 0);
+  colOf(o.ref).status = 'completed';
+  assert.strictEqual(await m.jobs.findLatePayments(), 1);
+  assert.match(last(o.from), /arrived late/); assert.strictEqual(await statusOf(o.ref), 'PAID');
+  await o.go(); assert.strictEqual(await statusOf(o.ref), 'DISPATCHED');
+  assert.strictEqual(await m.jobs.findLatePayments(), 0);
+}));
+
+test('xash pay: reversed payment stops an unsent order; after delivery ops is told', () => withXashPay(async () => {
+  const server = m.app.listen(0);
+  try {
+    const paid = async () => { const o = await payOrder('ECOCASH', 2); colOf(o.ref).status = 'completed';
+      assert.strictEqual(await m.payments.reconcilePayment(o.ref), 'PAID'); return o; };
+    const reverse = async (o) => { colOf(o.ref).status = 'reversed'; await xashEvent(server, { type: 'collection.reversed', reference: o.ref }); };
+    const a = await paid(); await reverse(a);
+    assert.strictEqual(await statusOf(a.ref), 'FAILED');
+    const posts = xash.st.posts; await a.go(); assert.strictEqual(xash.st.posts, posts, 'nothing bought');
+    const b = await paid(); await b.go(); await reverse(b);
+    assert.strictEqual(await statusOf(b.ref), 'DISPATCHED'); assert.match(last('263770000001'), /PAYMENT REVERSED/); assert.match(last('263770000001'), /lost this money/);
+  } finally { server.close(); }
+}));
+
+test('xash pay: failed sale after payment → refund due, and ops is told Xash can\'t refund', () => withXashPay(async () => {
+  const from = customer();
+  const r = await m.ordering.checkDetails({ waId: from, productId: ids['econet.airtime'], reference: '0771230005', amount: 1, payMethod: 'OMARI', payer: '0712345678' });
+  const ref = crypto.randomUUID(); await m.ordering.placeOrder(r.draft, ref);
+  colOf(ref).status = 'completed'; await m.payments.reconcilePayment(ref); await m.worker.processJob({ data: { merchantRef: ref } });
+  assert.strictEqual(await statusOf(ref), 'REFUND_DUE');
+  assert.match(last(from), /O'mari 0712345678/); assert.match(last('263770000001'), /Xash has no refunds/);
+}));
+
+test('safety lock: Xash test payments never run with another supplier\'s live key', () => withXashPay(async () => {
+  const { assertPaymentsMatchSupplier } = require('../../src/shared/config');
+  assertPaymentsMatchSupplier();
+  const key = process.env.RECHARGELY_API_KEY;
+  try {
+    process.env.SUPPLIER = 'rechargely'; process.env.RECHARGELY_API_KEY = 'rly_pk_live_x';
+    assert.throws(assertPaymentsMatchSupplier, /without paying/);
+  } finally { process.env.SUPPLIER = 'xash'; if (key === undefined) delete process.env.RECHARGELY_API_KEY; else process.env.RECHARGELY_API_KEY = key; }
+}));
 
 test('safety lock: simulated payments never run with a live supplier key', () => {
   const { assertPaymentsMatchSupplier } = require('../../src/shared/config');

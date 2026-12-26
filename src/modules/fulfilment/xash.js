@@ -43,7 +43,7 @@ async function call(method, path, data, headers = {}) {
         'Content-Type': 'application/json', ...headers },
       timeout: settings.rechargelyTimeoutMs(), validateStatus: () => true,
     });
-    return { status: res.status, data: res.data, ms: Date.now() - started };
+    return { status: res.status, data: res.data, headers: res.headers, ms: Date.now() - started };
   } catch (err) {
     err.ms = Date.now() - started;
     throw err;
@@ -194,5 +194,5 @@ async function check(req) {
 
 module.exports = {
   name: 'xash', title: 'Xash', preAuthTtlSeconds: () => 240, // quotes last 5 minutes; leave a margin
-  preAuth, auth, check, getProducts, getBalance, isTestKey, OUTCOME,
+  preAuth, auth, check, getProducts, getBalance, isTestKey, call, OUTCOME,
 };

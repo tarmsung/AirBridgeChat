@@ -117,7 +117,7 @@ function createReceiveHandler(onMessage) {
           console.info(`[WA] Duplicate delivery of ${msg.id} — skipped`);
           continue;
         }
-        console.info(`[WA] ← ${msg.from}: ${msg.flow ? '[flow completed]' : `"${msg.text.substring(0, 80)}"`}`);
+        console.info(`[WA] ← ${msg.from}: ${msg.flow ? '[flow completed]' : /^[\d\s-]{4,12}$/.test(msg.text) ? '[number]' /* may be a payment code */ : `"${msg.text.substring(0, 80)}"`}`);
         markRead(msg.id);
         await onMessage(msg.from, msg.text, msg.name, { flow: msg.flow || null });
       } catch (err) {

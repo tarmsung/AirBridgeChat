@@ -6,7 +6,8 @@
 //   check      → checkDetails: reference format, amount limits, payment method
 //                and wallet number, float cover, supplier status, then pre-auth
 //   place      → placeOrder: save the PENDING order and start the payment
-//                (EcoCash Direct, or ZB Smile & Pay for every other method)
+//                (EcoCash Direct, ZB Smile & Pay, or Xash collections)
+//   code       → submitOtp: the code an O'mari customer sends us
 
 const crypto = require('crypto');
 const redis = require('../../shared/redis');
@@ -20,6 +21,8 @@ const orders = require('../orders/orders');
 const customers = require('../customers/customers');
 const { initiatePayment } = require('../payments-ecocash/ecocash');
 const smilepay = require('../payments/smilepay');
+const xashPay = require('../payments/xashCollections');
+const { reconcilePayment } = require('../payments/reconcile');
 const payMethods = require('../payments/methods');
 const { alertOps } = require('../alerts/ops');
 
@@ -120,11 +123,14 @@ async function checkDetails(d) {
   const method = payMethods.getMethod(d.payMethod || 'ECOCASH');
   if (!method) return { ok: false, field: 'payMethod', error: 'Choose how you want to pay.' };
   let payerNumber = null;
-  if (method.kind === 'PUSH') {
+  if (payMethods.needsPayer(method)) {
     const payer = validateZimPhone(d.payer ?? d.ecocash);
-    if (!payer.valid || payer.network !== method.network) {
+    if (!payer.valid || (method.network && payer.network !== method.network)) {
       return { ok: false, field: 'payer',
-        error: `Enter the ${payMethods.NETWORK_TITLE[method.network]} number registered for ${method.title}.` };
+        error: `Enter the ${payMethods.NETWORK_TITLE[method.network] || 'mobile'} number registered for ${method.title}.` };
+    }
+    if (method.prefix && !method.prefix.test(payer.normalised)) {
+      return { ok: false, field: 'payer', error: `${method.title} payments need a number starting ${method.prefixText}.` };
     }
     payerNumber = payer.normalised;
   }
@@ -142,13 +148,14 @@ async function checkDetails(d) {
   if (await redis.get(SUPPLIER_DOWN_KEY)) {
     return { ok: false, field: 'product', error: `${product.name} isn't available right now. Please try again in a few minutes.` };
   }
+  const covered = async (usdAmount) => payMethods.selfFunding(payMethods.provider(), supplier.name) || wallet.canCover(usdAmount);
   const walletShort = async () => {
     await wallet.evaluate().catch(() => {});
     await alertOps({ key: 'wallet:order-refused', cooldownSeconds: 600, subject: 'Orders refused: wallet low',
       message: `🛑 A $${amount.toFixed(2)} order was refused because the ${supplier.title} wallet can't cover it. Top up.` });
     return { ok: false, field: 'product', error: `Sorry, ${product.name} is temporarily unavailable. Please try later.` };
   };
-  if (!quoted && !(await wallet.canCover(amount))) return walletShort();
+  if (!quoted && !(await covered(amount))) return walletShort();
 
   const draft = {
     customerId: customer.id, waId: d.waId, productId: product.id, productName: product.name,
@@ -188,7 +195,7 @@ async function checkDetails(d) {
     if (!(amount > 0) || amount > limits.max) {
       return { ok: false, field: 'product', error: `The amount due is ${usd(amount)}, which is over your ${usd(limits.max)} limit for one order.` };
     }
-    if (!(await wallet.canCover(amount))) return walletShort();
+    if (!(await covered(amount))) return walletShort();
   }
   const fee = catalogue.feeFor(product, amount);
   Object.assign(draft, { amount, fee, totalCharge: Number((amount + fee).toFixed(2)) });
@@ -212,6 +219,7 @@ async function checkDetails(d) {
       payLine: payerNumber ? `Pay with ${method.title} ${localPhone(payerNumber)}` : `Pay with ${method.title}`,
       payNote: {
         PUSH: `After you tap Pay, approve the ${method.title} prompt on your phone.`,
+        OTP: `After you tap Pay, ${method.title} texts you a code. Send it to us in this chat.`,
         CODE: 'After you tap Pay, we send you an InnBucks code to enter in the app.',
         LINK: "After you tap Pay, we send you a link to pay on ZB's secure page.",
       }[method.kind],
@@ -236,6 +244,7 @@ async function startPayment(draft, merchantRef, method) {
   const total = usd(draft.totalCharge);
   const expires = `⏳ Expires in ${settings.paymentTimeoutMinutes()} minutes · Ref: ${merchantRef.slice(0, 8)}`;
 
+  if (payMethods.provider() === 'xash') return startXashPayment(draft, merchantRef, method, { total, expires });
   if (payMethods.provider() !== 'smilepay') {
     await initiatePayment({ merchantRef, customerPhone: draft.payerNumber, amount: draft.totalCharge, description });
     return [{ type: 'text', text: `⏳ *Approve the payment on your phone*\n\nAn EcoCash prompt for *${total}* has been sent to ` +
@@ -266,11 +275,61 @@ async function startPayment(draft, merchantRef, method) {
     `You never type card or wallet details in this chat.\n\n${expires}`, `Pay ${total}`)];
 }
 
+/** Xash collections. Throws only when the customer certainly can't be charged. */
+async function startXashPayment(draft, merchantRef, method, { total, expires }) {
+  const { collection: c } = await xashPay.start({
+    orderRef: merchantRef, method: method.id, amount: draft.totalCharge, phone: draft.payerNumber || draft.waId,
+  });
+  const text = (t) => [{ type: 'text', text: t }];
+  if (!c) {
+    return text(`⏳ *${method.title} is slow to answer*\n\nIf you get a request to pay *${total}*, go ahead: we'll see it and send your order. ` +
+      `If nothing comes, reply *cancel* and try again.\n\n${expires}`);
+  }
+  await orders.setPaymentRef(merchantRef, c.id);
+  if (c.status === 'failed') throw new xashPay.PaymentRefused(c.failure_code || 'FAILED');
+
+  const test = xashPay.isTest();
+  const head = test ? `${TEST_NOTE}\n\n` : '';
+  if (method.kind === 'OTP') {
+    return text(`${head}🔢 *Send us your ${method.title} code*\n\n${method.title} is texting a code to ${localPhone(draft.payerNumber)}. ` +
+      `Reply here with that code to pay *${total}*.\n\nOnly send a code for a payment you started here.` +
+      `${test ? '\n\nIn this test no SMS is sent: the code is *12345*.' : ''}\n\n${expires}`);
+  }
+  const auto = test ? '\n\nIn this test you do nothing: it is paid by itself in a minute or two.' : '';
+  if (method.kind === 'CODE') {
+    return text(`${head}🔢 *Your InnBucks payment code*\n\n*${c.next_action?.code || ''}*\n\n` +
+      `Open InnBucks, choose Pay, and enter this code to pay *${total}*.${auto}\n\n${expires}`);
+  }
+  return text(`${head}⏳ *Approve the payment on your phone*\n\nAn ${method.title} prompt for *${total}* has been sent to ` +
+    `${localPhone(draft.payerNumber)}. Enter your PIN to pay.${auto}\n\n${expires}`);
+}
+
+/**
+ * The code an O'mari customer sent us in the chat.
+ * @returns {Promise<string|null>} a reply, or null when the result was already sent
+ */
+async function submitOtp(merchantRef, otp) {
+  const order = await orders.getByRef(merchantRef);
+  if (!order || order.status !== orders.STATUS.PENDING) return 'That payment is already finished. Reply *hi* to start a new order.';
+  let result;
+  try {
+    result = await xashPay.confirm(order, otp);
+  } catch (err) {
+    console.error(`[XashPay] confirm ${merchantRef}: ${err.message}`);
+    result = 'SENT'; // it may have arrived: look at the payment itself
+  }
+  if (result === 'WRONG') return "❌ That code isn't right, or it has expired. Send the latest code you received, or reply *cancel*.";
+  if (result === 'RETRY') return "⏳ O'mari isn't ready yet. Please send the code again in a few seconds.";
+  const outcome = await reconcilePayment(merchantRef, { by: 'chat.otp' });
+  return ['PAID', 'FAILED', 'SKIPPED'].includes(outcome) ? null : "⏳ Thank you. We're confirming your payment and will message you shortly.";
+}
+
 /**
  * Save the PENDING order and start the payment.
  * @param {object} draft        - from checkDetails()
  * @param {string} merchantRef  - order id (the gateway's order reference)
- * @returns {Promise<{ok: boolean, messages: object[], text: string}>} what to send the customer
+ * @returns {Promise<{ok: boolean, messages: object[], text: string, awaitOtp?: boolean}>} what to send the
+ *   customer; awaitOtp when their next message should be a payment code
  */
 async function placeOrder(draft, merchantRef) {
   const fail = (text) => ({ ok: false, text, messages: [{ type: 'text', text }] });
@@ -279,25 +338,29 @@ async function placeOrder(draft, merchantRef) {
   if (!product || (product.fixed_price != null && Number(product.fixed_price) !== Number(draft.amount))) {
     return fail('⚠️ That product or its price changed. Reply *hi* to start again.');
   }
-  if (!(await wallet.canCover(draft.amount))) return fail(`Sorry, ${product.name} is temporarily unavailable. Please try later.`);
+  const selfFunded = payMethods.selfFunding(payMethods.provider(), draft.supplier);
+  if (!selfFunded && !(await wallet.canCover(draft.amount))) return fail(`Sorry, ${product.name} is temporarily unavailable. Please try later.`);
   const method = payMethods.getMethod(draft.paymentMethod || 'ECOCASH');
   if (!method) return fail("That way to pay isn't available right now. Reply *hi* to choose another.");
 
   await orders.create({ ...draft, merchantRef, paymentMethod: method.id, paymentProvider: payMethods.provider() });
   try {
     const messages = await startPayment(draft, merchantRef, method);
-    return { ok: true, messages, text: messages.map((m) => m.text).join('\n\n') };
+    return { ok: true, messages, text: messages.map((m) => m.text).join('\n\n'), awaitOtp: method.kind === 'OTP' };
   } catch (err) {
     console.error(`[Order] Payment start failed for ${merchantRef}: ${err.message}`);
     await orders.transition(merchantRef, orders.STATUS.PENDING, orders.STATUS.FAILED, {
       by: 'ordering', meta: { error: `${method.title} payment could not be started` },
     });
+    if (err.code === 'LIMIT_EXCEEDED' || err.code === 'COLLECTION_METHOD_UNAVAILABLE') {
+      return fail(`❌ ${method.title} can't take this payment right now. You have not been charged. Reply *hi* to try another way to pay or a smaller amount.`);
+    }
     return fail(`❌ We couldn't start the ${method.title} payment. You have not been charged. Reply *hi* to try again.`);
   }
 }
 
 module.exports = {
   paymentMethods: payMethods.enabledMethods,
-  categoriesMenu, billersMenu, productsMenu, productView, checkDetails, summaryText, placeOrder,
+  categoriesMenu, billersMenu, productsMenu, productView, checkDetails, summaryText, placeOrder, submitOtp,
   localPhone, usd, SUPPLIER_DOWN_KEY,
 };

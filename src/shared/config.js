@@ -28,16 +28,17 @@ const COMMON = ['DATABASE_URL', 'REDIS_URL'];
 const WHATSAPP_SEND = ['WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_ACCESS_TOKEN'];
 const SUPPLIER = (process.env.SUPPLIER || 'rechargely').toLowerCase() === 'xash'
   ? ['XASH_API_KEY'] : ['RECHARGELY_API_KEY', 'RECHARGELY_API_SECRET'];
+const PAYMENTS = (process.env.PAYMENT_PROVIDER || '').toLowerCase() === 'xash' ? ['XASH_API_KEY'] : [];
 const ECOCASH = ['ECOCASH_BASE_URL', 'ECOCASH_API_KEY'];
 
 const REQUIRED = {
   api: [
-    ...COMMON, ...WHATSAPP_SEND, ...SUPPLIER, ...ECOCASH,
+    ...COMMON, ...WHATSAPP_SEND, ...SUPPLIER, ...PAYMENTS, ...ECOCASH,
     'WHATSAPP_APP_SECRET', 'WHATSAPP_VERIFY_TOKEN',
     'ECOCASH_CALLBACK_URL', 'ECOCASH_WEBHOOK_SECRET', 'ADMIN_API_KEY',
   ],
   worker:    [...COMMON, ...WHATSAPP_SEND, ...SUPPLIER],
-  scheduler: [...COMMON, ...WHATSAPP_SEND, ...SUPPLIER, ...ECOCASH],
+  scheduler: [...COMMON, ...WHATSAPP_SEND, ...SUPPLIER, ...PAYMENTS, ...ECOCASH],
 };
 
 /**
@@ -65,6 +66,10 @@ function assertPaymentsMatchSupplier() {
   const simulated = (process.env.SMILEPAY_MODE || '').toLowerCase() === 'simulate';
   if (simulated && !active().isTestKey()) {
     throw new Error(`SMILEPAY_MODE=simulate can't be used with a live ${activeName()} key: customers would get real products without paying`);
+  }
+  const xashPays = (process.env.PAYMENT_PROVIDER || '').toLowerCase() === 'xash';
+  if (xashPays && require('../modules/fulfilment/xash').isTestKey() && !active().isTestKey()) {
+    throw new Error(`PAYMENT_PROVIDER=xash with a test key can't be used with a live ${activeName()} key: customers would get real products without paying`);
   }
 }
 

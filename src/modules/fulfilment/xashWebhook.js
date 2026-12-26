@@ -1,5 +1,5 @@
 // src/modules/fulfilment/xashWebhook.js
-// Xash webhooks: a hint that a sale changed. The status we act on always comes
+// Xash webhooks: a hint that a sale or a customer's payment changed. The status we act on always comes
 // from our own lookup. Orders also settle without webhooks (the scheduler asks
 // every minute); only a sale reversed after delivery needs this to be noticed.
 
@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const express = require('express');
 const redis = require('../../shared/redis');
 const { settleOrder } = require('./worker');
+const { reconcilePayment, handleReversal } = require('../payments/reconcile');
 const xash = require('./xash');
 const { alertOps } = require('../alerts/ops');
 
@@ -63,6 +64,9 @@ router.post('/', async (req, res) => {
     }
     console.info(`[Xash] ${type} ${reference || ''}`);
     if (/^transaction\./.test(type || '') && reference) await settleOrder(reference, { by: 'xash.webhook' });
+    if (type === 'collection.reversed' && reference) await handleReversal(reference, { by: 'xash.webhook' });
+    else if (/^collection\./.test(type || '') && reference
+      && (await reconcilePayment(reference, { by: 'xash.webhook' })) === 'LOOKUP_ERROR') throw new Error('payment lookup failed');
     const warning = await accountAlert(req.body || {});
     if (warning) await alertOps(warning);
     if (id) await redis.set(seenKey, 'done', 'EX', 7 * 86400);

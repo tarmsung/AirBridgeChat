@@ -6,6 +6,7 @@
 //   menu                          → text/list menu (fallback)
 //   token                         → resend the last ZESA token
 //   cancel / stop / reset         → end the conversation
+//   a code, when O'mari asked for one → finish the payment
 //   anything else                 → continue the menu, or "still waiting for payment"
 
 const customers = require('../customers/customers');
@@ -49,7 +50,7 @@ async function routeMessage(phone, text, displayName, extra = {}) {
     }
     const placed = await ordering.placeOrder(completion.draft, completion.merchantRef);
     await reply(phone, placed.messages);
-    if (placed.ok) await setSession(phone, { step: 'AWAITING_PAYMENT', merchantRef: completion.merchantRef });
+    if (placed.ok) await setSession(phone, { step: 'AWAITING_PAYMENT', merchantRef: completion.merchantRef, awaitOtp: placed.awaitOtp });
     return;
   }
 
@@ -81,6 +82,14 @@ async function routeMessage(phone, text, displayName, extra = {}) {
   }
 
   const session = await getSession(phone);
+
+  if (session?.step === 'AWAITING_PAYMENT' && session.awaitOtp) {
+    const code = t.replace(/[\s-]/g, '');
+    const answer = /^\d{4,8}$/.test(code) ? await ordering.submitOtp(session.merchantRef, code)
+      : "🔢 We're waiting for your O'mari code. Send just the numbers from the SMS, or reply *cancel* to start over.";
+    if (answer) await reply(phone, [{ type: 'text', text: answer }]);
+    return;
+  }
 
   if (!session || GREETINGS.has(lower)) {
     if (session?.step === 'AWAITING_PAYMENT') {

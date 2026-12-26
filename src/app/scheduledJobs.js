@@ -10,6 +10,7 @@ const suppliers = require('../modules/fulfilment/supplier');
 const { settleOrder } = require('../modules/fulfilment/worker');
 const receipts = require('../modules/receipts/receipts');
 const { reconcilePayment } = require('../modules/payments/reconcile');
+const xashPay = require('../modules/payments/xashCollections');
 const { sendText } = require('../modules/messaging/client');
 const { alertOps } = require('../modules/alerts/ops');
 
@@ -27,6 +28,23 @@ async function reconcilePendingPayments() {
     results[outcome] = (results[outcome] || 0) + 1;
   }
   return results;
+}
+
+/**
+ * A Xash payment can arrive up to a day after we cancelled its order. The webhook
+ * says so; this finds any whose webhook was lost.
+ */
+async function findLatePayments() {
+  const { rows } = await db.query(
+    `SELECT merchant_ref FROM transactions WHERE payment_provider = 'xash' AND status IN ('FAILED','EXPIRED')
+       AND created_at > NOW() - INTERVAL '2 days'`);
+  if (rows.length === 0) return 0;
+  const paid = new Set(await xashPay.completedSince(new Date(Date.now() - 2 * 86400e3).toISOString().slice(0, 10)));
+  let found = 0;
+  for (const { merchant_ref: ref } of rows) {
+    if (paid.has(ref) && (await reconcilePayment(ref, { by: 'scheduler.late' })) === 'PAID') found++;
+  }
+  return found;
 }
 
 /**
@@ -114,4 +132,4 @@ async function dailySummary() {
       `${suppliers.active().getBalance ? '' : '\nReconcile the wallet against the Rechargely Transactions report.'}` });
 }
 
-module.exports = { reconcilePendingPayments, settleOpenSales, flagStaleFulfilling, checkWallet, syncCatalogue, dailySummary };
+module.exports = { reconcilePendingPayments, findLatePayments, settleOpenSales, flagStaleFulfilling, checkWallet, syncCatalogue, dailySummary };

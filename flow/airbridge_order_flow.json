@@ -314,7 +314,7 @@
             "type": "TextInput",
             "name": "payer",
             "label": "Wallet number",
-            "helper-text": "Only for EcoCash or OneMoney: the number that pays",
+            "helper-text": "The wallet that pays. Not needed for InnBucks or cards",
             "input-type": "phone",
             "required": false,
             "init-value": "${data.payer_init}"

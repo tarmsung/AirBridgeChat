@@ -4,7 +4,7 @@
 //
 //   CATEGORY → BILLER → PRODUCT → REFERENCE → AMOUNT → PAYMETHOD → PAYER → CONFIRM → AWAITING_PAYMENT
 //   (BILLER is skipped when there's one; AMOUNT when the price is fixed;
-//    PAYMETHOD when only one way to pay is on; PAYER unless EcoCash/OneMoney)
+//    PAYMETHOD when only one way to pay is on; PAYER unless EcoCash/OneMoney/O'mari)
 //
 // Every handler returns { messages, session } — session null means "end".
 
@@ -100,14 +100,14 @@ function nextAfterDetails(s) {
     s.payMethod = methods[0].id;
   }
   const method = payMethods.getMethod(s.payMethod);
-  if (method && method.kind === 'PUSH' && !s.ecocash) return askEcocash(s);
+  if (method && payMethods.needsPayer(method) && !s.ecocash) return askEcocash(s);
   return check(s);
 }
 
 function askPayMethod(s, error) {
   s.step = 'PAYMETHOD'; s.page = 0;
   const items = ordering.paymentMethods().map((m) => ({ id: `METHOD:${m.id}`, title: m.title,
-    description: { PUSH: 'Approve with your PIN', CODE: 'Pay with a code in the app', LINK: "Pay on ZB's secure page" }[m.kind] }));
+    description: { PUSH: 'Approve with your PIN', OTP: 'Pay with a code sent by SMS', CODE: 'Pay with a code in the app', LINK: "Pay on ZB's secure page" }[m.kind] }));
   return { messages: [listPage(`${error ? `❌ ${error}\n\n` : ''}How do you want to pay?`, 'Ways to pay', items)], session: s };
 }
 
@@ -116,10 +116,11 @@ async function askEcocash(s, error) {
   const method = payMethods.getMethod(s.payMethod || 'ECOCASH');
   const options = [];
   const last = await customers.lastPayer(s.customerId);
-  const lastOk = last && validateZimPhone(last).network === method.network;
+  const fits = (p) => p.valid && (!method.network || p.network === method.network) && (!method.prefix || method.prefix.test(p.normalised));
+  const lastOk = last && fits(validateZimPhone(last));
   if (lastOk) options.push(last);
   const own = validateZimPhone(s.phone);
-  if (own.valid && own.network === method.network && !options.includes(own.normalised)) options.push(own.normalised);
+  if (fits(own) && !options.includes(own.normalised)) options.push(own.normalised);
   const prompt = `${error ? `❌ ${error}\n\n` : ''}Which *${method.title} number* will pay?`;
   if (options.length) {
     return { messages: [{ type: 'buttons', text: `${prompt} Tap one or type another.`,
@@ -227,7 +228,7 @@ Please send the ${view.label} again.`);
       const merchantRef = crypto.randomUUID();
       const placed = await ordering.placeOrder(s.draft, merchantRef);
       if (!placed.ok) return { messages: [text(placed.text)], session: null };
-      return { messages: [text(placed.text)], session: { step: 'AWAITING_PAYMENT', merchantRef } };
+      return { messages: placed.messages, session: { step: 'AWAITING_PAYMENT', merchantRef, awaitOtp: placed.awaitOtp } };
     }
     default:
       return start(phone);

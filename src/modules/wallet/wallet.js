@@ -78,6 +78,12 @@ const debitForOrder = (order) => addEntry({
   transactionId: order.id, note: `${order.category} ${order.product_name || ''}`.trim(),
 });
 
+/** A customer's payment that landed in this wallet (Xash collections), once per order. */
+const creditForPayment = (order) => addEntry({
+  type: 'TOPUP', amount: Math.abs(Number(order.total_charge)), reference: `payment:${order.merchant_ref}`,
+  transactionId: order.id, note: `Customer paid by ${order.payment_method}`,
+});
+
 /** Give an order's debit back, once per order (only if it was debited). */
 async function reverseForOrder(order, note) {
   const { rowCount } = await db.query('SELECT 1 FROM wallet_ledger WHERE reference = $1', [`debit:${order.merchant_ref}`]);
@@ -112,11 +118,14 @@ async function evaluate() {
   if (!account) return null;
   const zone = getZone(account);
   const balance = Number(account.balance);
+  // Orders paid through Xash bring their own money, so they aren't blocked
+  const { provider, selfFunding } = require('../payments/methods');
+  const blocks = !selfFunding(provider(), (process.env.SUPPLIER || '').toLowerCase());
 
   if (zone === 'CRITICAL') {
     await redis.set(BLOCK_KEY, '1');
-    await alertOps({ key: 'wallet:CRITICAL', cooldownSeconds: 300, subject: 'Wallet CRITICAL — orders blocked',
-      message: `🚨 Supplier wallet CRITICAL\nBalance: $${balance.toFixed(2)}\nNew orders are blocked until you top up.` });
+    await alertOps({ key: 'wallet:CRITICAL', cooldownSeconds: 300, subject: blocks ? 'Wallet CRITICAL — orders blocked' : 'Wallet almost empty',
+      message: `🚨 Supplier wallet CRITICAL\nBalance: $${balance.toFixed(2)}\n${blocks ? 'New orders are blocked until you top up.' : "Orders still work, because customers' payments cover them. Top up to be safe."}` });
   } else {
     await redis.del(BLOCK_KEY);
     if (zone === 'WARNING') {
@@ -128,6 +137,6 @@ async function evaluate() {
 }
 
 module.exports = {
-  getAccount, getZone, addEntry, topUp, adjust, debitForOrder, reverseForOrder,
+  getAccount, getZone, addEntry, topUp, adjust, debitForOrder, creditForPayment, reverseForOrder,
   isBlocked, canCover, evaluate, BLOCK_KEY,
 };
