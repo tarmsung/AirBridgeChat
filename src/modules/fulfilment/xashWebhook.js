@@ -7,6 +7,8 @@ const crypto = require('crypto');
 const express = require('express');
 const redis = require('../../shared/redis');
 const { settleOrder } = require('./worker');
+const xash = require('./xash');
+const { alertOps } = require('../alerts/ops');
 
 const MAX_AGE_SECONDS = 300;
 
@@ -16,6 +18,33 @@ function verify(rawBody, timestamp, signature, secret = process.env.XASH_WEBHOOK
   const given = Buffer.from(String(signature));
   return given.length === expected.length && crypto.timingSafeEqual(given, expected)
     && Math.abs(Date.now() / 1000 - Number(timestamp)) <= MAX_AGE_SECONDS;
+}
+
+const LIMIT_TITLE = {
+  sale_max: 'the most allowed for one sale', sales_daily_max: 'the most you can sell in a day',
+  collection_max: 'the most allowed for one customer payment', collections_daily_max: 'the most you can collect in a day',
+  topup_daily_max: 'the most you can top up in a day',
+};
+
+/** Warnings about our Xash account, for a person to act on. Returns null for other events. */
+async function accountAlert({ type, reference, environment }) {
+  const test = environment === 'test' ? ' (test mode)' : '';
+  if (type === 'balance.low') {
+    const balance = await xash.getBalance().catch(() => null);
+    return { subject: `Xash balance low${test}`,
+      message: `⚠️ Your Xash balance is low${test}${balance == null ? '' : `: $${balance.toFixed(2)} left`}.\nTop up in the Xash portal, or orders will stop.` };
+  }
+  if (type === 'partner.limit_reached') {
+    return { subject: `Xash limit reached${test}`,
+      message: `⚠️ Xash refused an order${test}: it went over ${LIMIT_TITLE[reference] || `your limit (${reference})`}.\n` +
+        'Daily limits reset at midnight, Harare time. Business verification raises them.' };
+  }
+  if (type === 'partner.paused') {
+    return { subject: `Xash account PAUSED${test}`,
+      message: `🚨 Xash has PAUSED your account${test}. Customers can't buy until it's lifted.\n` +
+        'If your balance is below zero, top up. Otherwise contact Xash support.' };
+  }
+  return null;
 }
 
 const router = express.Router();
@@ -29,6 +58,8 @@ router.post('/', async (req, res) => {
     if (id && !(await redis.set(seenKey, '1', 'EX', 7 * 86400, 'NX'))) return res.json({ ok: true, duplicate: true });
     console.info(`[Xash] ${type} ${reference || ''}`);
     if (/^transaction\./.test(type || '') && reference) await settleOrder(reference, { by: 'xash.webhook' });
+    const warning = await accountAlert(req.body || {});
+    if (warning) await alertOps(warning);
     return res.json({ ok: true });
   } catch (err) {
     console.error(`[Xash] webhook ${type} ${reference || ''} failed: ${err.message}`);

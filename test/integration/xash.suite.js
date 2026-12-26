@@ -289,6 +289,28 @@ test('webhook: signature required; reversal after delivery → refund due, once'
   } finally { server.close(); }
 });
 
+test('webhook: account warnings reach ops, once each', async () => {
+  const server = m.app.listen(0);
+  const ops = () => fakes.state.sent.filter((x) => x.to === '263770000001').map(textOf);
+  const post = (event) => {
+    const raw = JSON.stringify({ environment: 'live', ...event }); const ts = String(Math.floor(Date.now() / 1000));
+    return fetch(`http://127.0.0.1:${server.address().port}/webhook/xash`, { method: 'POST', body: raw, headers: { 'Content-Type': 'application/json',
+      'X-Xash-Timestamp': ts, 'X-Xash-Signature': crypto.createHmac('sha256', 'whsec_x').update(`${ts}.${raw}`).digest('hex') } });
+  };
+  try {
+    const start = ops().length;
+    xash.st.balance = '12.40';
+    await post({ event_id: 'evt_low', type: 'balance.low' });
+    await post({ event_id: 'evt_low', type: 'balance.low' });
+    await post({ event_id: 'evt_limit', type: 'partner.limit_reached', reference: 'sales_daily_max' });
+    await post({ event_id: 'evt_pause', type: 'partner.paused' });
+    await post({ event_id: 'evt_ping', type: 'webhook.test' });
+    const got = ops().slice(start);
+    assert.strictEqual(got.length, 3);
+    assert.match(got[0], /\$12\.40 left/); assert.match(got[1], /sell in a day/); assert.match(got[2], /PAUSED/);
+  } finally { server.close(); }
+});
+
 test('safety lock: simulated payments never run with a live supplier key', () => {
   const { assertPaymentsMatchSupplier } = require('../../src/shared/config');
   const saved = { k: process.env.XASH_API_KEY, s: process.env.SMILEPAY_MODE };
