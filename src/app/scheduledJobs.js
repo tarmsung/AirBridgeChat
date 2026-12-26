@@ -4,6 +4,7 @@
 const db = require('../shared/db');
 const { settings } = require('../shared/config');
 const orders = require('../modules/orders/orders');
+const profit = require('../modules/orders/profit');
 const wallet = require('../modules/wallet/wallet');
 const catalogue = require('../modules/catalogue/catalogue');
 const suppliers = require('../modules/fulfilment/supplier');
@@ -126,8 +127,13 @@ async function dailySummary() {
     `SELECT status, COUNT(*)::int AS n FROM transactions WHERE status IN ('NEEDS_REVIEW','PROCESSING','REFUND_DUE') GROUP BY status`);
   const lines = rows.map((r) => `  ${r.status}: ${r.n} ($${Number(r.usd).toFixed(2)})`).join('\n') || '  no orders';
   const todo = open.rows.map((r) => `  ${r.status}: ${r.n}`).join('\n') || '  nothing';
+  const [day, month] = await Promise.all([profit.lastDay(), profit.thisMonth()]);
+  const usd = (n) => `$${n.toFixed(2)}`;
+  const earned = day.orders || !day.unknown
+    ? `\n💰 Last 24h: sold ${usd(day.sales)}, cost ${usd(day.cost)}, *profit ${usd(day.profit)}*\n💰 This month: sold ${usd(month.sales)}, *profit ${usd(month.profit)}*` : '';
+  const test = suppliers.active().isTestKey() ? ' (test mode)' : '';
   await alertOps({ subject: 'Daily summary',
-    message: `📊 AirBridge daily summary\nWallet: $${Number(account.balance).toFixed(2)} (${wallet.getZone(account)})\n` +
+    message: `📊 AirBridge daily summary${test}${earned}\nWallet: $${Number(account.balance).toFixed(2)} (${wallet.getZone(account)})\n` +
       `Last 24h:\n${lines}\nNeeds action:\n${todo}` +
       `${suppliers.active().getBalance ? '' : '\nReconcile the wallet against the Rechargely Transactions report.'}` });
 }

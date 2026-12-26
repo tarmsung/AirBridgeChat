@@ -97,7 +97,7 @@ function startXash() {
         if (end === '0008' && !q.dropped) { q.dropped = true; return req.socket.destroy(); }           // never arrived
         const status = end === '0009' ? 'pending' : end === '0005' ? 'failed' : 'completed';
         const token = q.product === 'zetdc.prepaid' && status === 'completed';
-        const sale = { id: `tx_${st.sales.size + 1}`, reference: body.reference, status, product: q.product, face_value: q.face,
+        const sale = { id: `tx_${st.sales.size + 1}`, reference: body.reference, status, product: q.product, face_value: q.face, total_debit: (Number(q.face) * 0.93).toFixed(2),
           fulfilment: !token || end === '0011' ? null
             : end === '0022' ? { token: '11112222333344445555', tokens: ['99998888777766665555', '11112222333344445555'], units: '26.0 kWh' }
               : { token: '1111 2222 3333 4444 5555', units: '26.0 kWh' },
@@ -487,6 +487,25 @@ test('xash pay: failed sale after payment → refund due, and ops is told Xash c
   assert.strictEqual(await statusOf(ref), 'REFUND_DUE');
   assert.match(last(from), /O'mari 0712345678/); assert.match(last('263770000001'), /Xash has no refunds/);
 }));
+
+test('daily summary: profit is what customers paid minus what Xash charged, delivered orders only', async () => {
+  const profit = require('../../src/modules/orders/profit');
+  const start = await profit.lastDay();
+  const a = await buy('econet.airtime', '0771231234', 10); await a.go();
+  const slow = await buy('econet.airtime', '0771230009', 20); await slow.go();                     // not delivered yet
+  const failed = await buy('econet.airtime', '0771230005', 5); await failed.go();
+  let now = await profit.lastDay();
+  assert.strictEqual(now.orders - start.orders, 1);
+  assert.strictEqual(Number((now.sales - start.sales).toFixed(2)), 10);
+  assert.strictEqual(Number((now.profit - start.profit).toFixed(2)), 0.7);
+  Object.assign(xash.st.sales.get(slow.ref).sale, { status: 'completed' });
+  await m.jobs.settleOpenSales();                                                                  // delivered later: cost comes from the check
+  now = await profit.lastDay();
+  assert.strictEqual(Number((now.profit - start.profit).toFixed(2)), 2.1);
+  await m.jobs.dailySummary();
+  assert.match(last('263770000001'), new RegExp(`profit \\$${now.profit.toFixed(2).replace('.', '\\.')}`));
+  assert.match(last('263770000001'), /test mode/);
+});
 
 test('safety lock: Xash test payments never run with another supplier\'s live key', () => withXashPay(async () => {
   const { assertPaymentsMatchSupplier } = require('../../src/shared/config');
