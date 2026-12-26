@@ -527,6 +527,26 @@ test('pacing: a rush through the real queue is all delivered, even when Xash say
   } finally { xash.st.busy = 0; await worker.close(); }
 });
 
+test('alerts: normal text within 24 hours of the last message, the approved template after that', async () => {
+  const { alertOps } = require('../../src/modules/alerts/ops');
+  const ops = '263770000001';
+  const lastRaw = () => fakes.state.sent.filter((s) => s.to === ops).at(-1);
+  process.env.WHATSAPP_OPS_TEMPLATE = 'airbridge_account_alert';
+  try {
+    await alertOps({ subject: 'x', message: 'Refund due\n$5.00 to EcoCash' }); // has never messaged the bot
+    const sent = JSON.stringify(lastRaw());
+    assert.match(sent, /airbridge_account_alert/); assert.match(sent, /Refund due · \$5\.00/);
+    await alertOps({ subject: 'x', message: 'y'.repeat(3000) });
+    assert.ok(JSON.stringify(lastRaw()).length < 1200, 'long alerts are shortened to fit');
+    await m.db.query("INSERT INTO customers (whatsapp_number, last_active_at) VALUES ($1, NOW())", [ops]);
+    await alertOps({ subject: 'x', message: 'Inside the window' });
+    assert.match(last(ops), /Inside the window/); assert.doesNotMatch(JSON.stringify(lastRaw()), /airbridge_account_alert/);
+    await m.db.query("UPDATE customers SET last_active_at = NOW() - INTERVAL '25 hours' WHERE whatsapp_number = $1", [ops]);
+    await alertOps({ subject: 'x', message: 'Outside again' });
+    assert.match(JSON.stringify(lastRaw()), /airbridge_account_alert/);
+  } finally { delete process.env.WHATSAPP_OPS_TEMPLATE; }
+});
+
 test('daily summary: profit is what customers paid minus what Xash charged, delivered orders only', async () => {
   const profit = require('../../src/modules/orders/profit');
   const start = await profit.lastDay();
